@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import types
 from pathlib import Path
 from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
@@ -34,8 +35,11 @@ TIPS = {
     "pick": PICK_ZERO,
     "carriage": "Unlock, jog to the end of travel, then Set far end here.",
     "jog": "Arrow keys jog. Shift for bigger steps.",
-    "strings": "Jog the tip over a string, then Set here.",
-    "angles": "Clear misses every string. Strum drags across them.",
+    "strings": "Jog the tip over a string with the pick straight down, then Set here. If they all drift from home "
+               "together, Shift all moves every string by the same amount. To here moves them all so the chosen "
+               "string is under the tip.",
+    "angles": "All heights are mm above the lowest point the tip can reach, which is the pick straight down. "
+              "Strings sit somewhere between Floor and Lift. The diagram shows how long one pluck takes.",
     "radius": "Type it in, or measure. Put the tip over a string with the pick straight down and press Mark straight. "
               "Tilt the pick 20 degrees or more, jog the carriage until the tip is over the same string, "
               "then press Mark tilted.",
@@ -43,14 +47,17 @@ TIPS = {
     "midi": "Create a port in loopMIDI and send an Ableton track to it.",
 }
 FIELD_TIPS = {
-    "Clear": "Pick tilt that lifts the tip over every string. Used when travelling between strings. "
-             "Bigger lifts more. The diagram shows the lift in mm.",
-    "Strum": "Pick tilt while dragging across all six strings. Smaller digs in deeper.",
-    "Pluck": "Pick tilt at the bottom of a u, square or v pluck. 0 is straight down, the deepest the tip goes.",
-    "Path": "Shape the tip follows around each string. smooth is one streamed U and the fastest. "
-            "u, square and v are chains of moves.",
+    "Lift": "Tip height while travelling between strings and at the start and end of every pluck. "
+            "Set it just high enough that nothing touches when the pick passes over the strings.",
+    "Floor": "Tip height at the bottom of every pluck. Lower digs in more. Raise it if the tip catches too hard.",
+    "Strum": "Tip height while dragging across all six strings for a strum.",
+    "Path": "Shape the tip follows under each string. u is one smooth curve and the fastest. "
+            "square goes straight down beside the string, across at Floor, and straight up.",
+    "Lean": "Which way the pick tilts during a pluck. lead points the tip the way it is sweeping and flips the tilt "
+            "in the gap next to the string when the direction changes. hop never flips. It always sweeps the way "
+            "the tip leans and travels over the string to its far side when it has to, which is faster. trail "
+            "points the tip back. fixed never flips and sweeps whichever way is nearer.",
     "Width": "How far the tip travels side to side during a pluck, as a fraction of the gap between strings.",
-    "Dip mm": "smooth only. How far the tip drops from the lifted height at the middle of a pluck.",
     "Pulley center difference": "Distance from the pulley center, where the pick pivots, to the pick tip.",
 }
 
@@ -291,33 +298,42 @@ class App:
                      state="readonly").pack(side="left", padx=4)
         for text, cmd in (("Go to", self.go_string), ("Set here", self.set_string), ("Pluck", self.pluck_string)):
             ttk.Button(r, text=text, command=cmd).pack(side="left", padx=(0, 4))
+        r = self._row(s)
+        ttk.Label(r, text="Shift all").pack(side="left")
+        for text, dx in (("-1", -1.0), ("-0.25", -0.25), ("+0.25", 0.25), ("+1", 1.0)):
+            ttk.Button(r, text=text, width=5, command=lambda d=dx: self.shift_strings(d)).pack(side="left", padx=(4, 0))
+        ttk.Button(r, text="To here", command=self.shift_to_here).pack(side="left", padx=(8, 0))
         self.strings_var = tk.StringVar()
         ttk.Label(s, textvariable=self.strings_var, font=("TkFixedFont", 9), justify="left").pack(anchor="w", pady=4)
 
-        a = self._frame(f, "Pick angles, degrees", "angles")
-        g = merged(self.cfg, self.cal, "gestures")
+        a = self._frame(f, "Pluck and strum", "angles")
+        g = guitar.gestures(self.cfg, self.cal)
+        self.lift_var = tk.DoubleVar(value=float(g.get("lift_mm", 2.5)))
+        self.strum_h_var = tk.DoubleVar(value=float(g.get("strum_mm", 0.3)))
+        self.floor_var = tk.DoubleVar(value=float(g.get("pluck_floor", 0)))
+        self.width_var = tk.DoubleVar(value=float(g.get("pluck_width", 0.6)))
+        self.radius_var = tk.DoubleVar(value=float(g.get("tip_radius", 51.6)))
         r = self._row(a)
-        self.clear_var = tk.DoubleVar(value=float(g["clear_angle"]))
-        self.strum_var = tk.DoubleVar(value=float(g["strum_angle"]))
-        self.depth_var = tk.DoubleVar(value=float(g.get("pluck_depth", 0)))
-        for label, var, lo, hi in (("Clear", self.clear_var, 5, 42), ("Strum", self.strum_var, 0, 40),
-                                   ("Pluck", self.depth_var, 0, 30)):
+        for label, var, lo, hi, inc in (("Lift", self.lift_var, 0.5, 13, 0.25), ("Floor", self.floor_var, 0, 12, 0.25),
+                                        ("Strum", self.strum_h_var, 0, 12, 0.1)):
             self._label(r, label)
-            sb = ttk.Spinbox(r, textvariable=var, from_=lo, to=hi, increment=1, width=5, command=self.angles_changed)
+            sb = ttk.Spinbox(r, textvariable=var, from_=lo, to=hi, increment=inc, width=5, command=self.angles_changed)
             sb.pack(side="left", padx=(4, 10))
             sb.bind("<Return>", lambda e: self.angles_changed())
             sb.bind("<FocusOut>", lambda e: self.angles_changed())
         r = self._row(a)
         self._label(r, "Path")
         self.shape_var = tk.StringVar(value=str(g.get("pluck_shape", "u")))
-        cb = ttk.Combobox(r, textvariable=self.shape_var, values=["smooth", "u", "square", "v"], width=7, state="readonly")
+        cb = ttk.Combobox(r, textvariable=self.shape_var, values=["u", "square"], width=7, state="readonly")
         cb.pack(side="left", padx=(4, 10))
         cb.bind("<<ComboboxSelected>>", lambda e: self.angles_changed())
-        self.width_var = tk.DoubleVar(value=float(g.get("pluck_width", 0.6)))
-        self.radius_var = tk.DoubleVar(value=float(g.get("tip_radius", 25)))
-        self.dip_var = tk.DoubleVar(value=float(g.get("pluck_dip", 3)))
-        for label, var, lo, hi, inc in (("Width", self.width_var, 0.2, 1.0, 0.05),
-                                        ("Dip mm", self.dip_var, 0.5, 15, 0.5)):
+        self._label(r, "Lean")
+        self.lean_var = tk.StringVar(value=str(g.get("pluck_lean", "lead")))
+        cb = ttk.Combobox(r, textvariable=self.lean_var, values=["lead", "hop", "trail", "fixed"], width=6, state="readonly")
+        cb.pack(side="left", padx=(4, 10))
+        cb.bind("<<ComboboxSelected>>", lambda e: self.angles_changed())
+        r = self._row(a)
+        for label, var, lo, hi, inc in (("Width", self.width_var, 0.2, 1.0, 0.05),):
             self._label(r, label)
             sb = ttk.Spinbox(r, textvariable=var, from_=lo, to=hi, increment=inc, width=5, command=self.angles_changed)
             sb.pack(side="left", padx=(4, 10))
@@ -737,7 +753,7 @@ class App:
 
     # ------------------------------------------------------------ play
     def guitar(self):
-        return Guitar(self.link, self.cfg, self.cal)
+        return Guitar(self.link, self.cfg, self.cal, log=self.log_line, cancel=self.cancel)
 
     def update_strings_label(self):
         s = self.cal.get("strings") or {}
@@ -746,10 +762,8 @@ class App:
 
     def go_string(self):
         if self.need_hold():
-            g = self.guitar()
-            g.side = 1 if self.link.pose[1] >= 0 else -1
-            self.link.move(g.carriage_x(g.strings[int(self.string_var.get())], g.side * g.clear), g.side * g.clear,
-                           wait=False)
+            n = int(self.string_var.get())
+            self.run_bg(f"go to {n}", lambda: self.guitar().hover(n))
 
     def set_string(self):
         if self.need_hold() and self.link.pose:
@@ -760,10 +774,30 @@ class App:
             self.mark_dirty()
             self.update_strings_label()
 
+    def shift_strings(self, dx):
+        s = self.cal.get("strings") or {}
+        if not s:
+            return
+        for n in s:
+            s[n] = round(float(s[n]) + dx, 2)
+        self.note("shift_strings", dx=round(dx, 3))
+        self.log_line(f"strings shifted {dx:+.2f} mm")
+        self.mark_dirty()
+        self.update_strings_label()
+
+    def shift_to_here(self):
+        if not (self.need_hold() and self.link.pose):
+            return
+        n = int(self.string_var.get())
+        s = self.cal.get("strings") or {}
+        if n not in s:
+            return messagebox.showinfo("Diffy pick", f"String {n} is not set yet.")
+        self.shift_strings(self.guitar().tip_x(*self.link.pose) - float(s[n]))
+
     def pluck_string(self):
         if self.need_hold():
             n = int(self.string_var.get())
-            self.run_bg(f"pluck {n}", lambda: self.guitar().pluck(n, wait=True))
+            self.run_bg(f"pluck {n}", lambda: self.guitar().pluck(n))
 
     def radius_mark(self, key):
         if not self.need_hold():
@@ -793,93 +827,79 @@ class App:
     def angles_changed(self):
         g = self.cal.setdefault("gestures", {})
         try:
-            vals = [float(v.get()) for v in (self.clear_var, self.strum_var, self.depth_var, self.width_var,
-                                             self.radius_var, self.dip_var)]
+            lift, floor, strum, width, R = (float(v.get()) for v in (self.lift_var, self.floor_var, self.strum_h_var,
+                                                                     self.width_var, self.radius_var))
         except (tk.TclError, ValueError):
             return  # half-typed number
-        if not 5 <= vals[4] <= 120:
+        if not 5 <= R <= 120:
             return
-        g["clear_angle"], g["strum_angle"] = float(self.clear_var.get()), float(self.strum_var.get())
-        g["pluck_depth"], g["pluck_shape"] = float(self.depth_var.get()), self.shape_var.get()
-        g["pluck_width"], g["tip_radius"] = float(self.width_var.get()), float(self.radius_var.get())
-        g["pluck_dip"] = float(self.dip_var.get())
+        for old in ("clear_angle", "strum_angle", "pluck_depth", "pluck_dip"):
+            g.pop(old, None)
+        g.update(lift_mm=lift, pluck_floor=floor, strum_mm=strum, pluck_width=width, tip_radius=R,
+                 pluck_shape=self.shape_var.get(), pluck_lean=self.lean_var.get())
         self.draw_diagram()
         self.mark_dirty()
 
     def draw_diagram(self):
-        """Left, the whole pick to scale. Right, the tip zoomed in with the strings and the pluck path."""
+        """Left, the whole pick to scale. Right, the tip close up with the pluck path and its timing."""
         c = self.diagram
         c.delete("all")
         try:
-            R, clear, strum = float(self.radius_var.get()), float(self.clear_var.get()), float(self.strum_var.get())
-            width, dip, low = float(self.width_var.get()), float(self.dip_var.get()), float(self.depth_var.get())
+            float(self.radius_var.get()), float(self.lift_var.get()), float(self.strum_h_var.get())
+            float(self.width_var.get()), float(self.floor_var.get())
         except (tk.TclError, ValueError):
             return
-        if R <= 0:
-            return
-        shape = self.shape_var.get()
-        g = self.guitar() if self.link else None
-        sp = g.spacing() if g else float(merged(self.cfg, self.cal, "gestures")["string_spacing"])
+        speed = self.link.speed if self.link else float(self.speed_var.get())
+        dummy = types.SimpleNamespace(travel=self.link.travel if self.link else 125.0, homed=False, speed=speed,
+                                      note=lambda **kv: None)
+        g = Guitar(dummy, self.cfg, self.cal)
+        R, sp = g.R, g.spacing()
         f = ("TkDefaultFont", 8)
-
-        def lift(phi):
-            return R * (1 - math.cos(math.radians(phi)))
+        ps = g.deg(g.strum_h)
 
         # whole pick
         px, py, k = 70, 18, 140 / R
         c.create_oval(px - 5, py - 5, px + 5, py + 5, outline=FG, width=2)
         c.create_text(px, py - 10, text="pulley", fill=MUTED, font=f)
-        for phi, col, dash, w in ((0, MUTED, (3, 3), 1), (strum, ORANGE, (5, 3), 1), (clear, PICK, None, 2)):
+        for phi, col, dash, w in ((0, MUTED, (3, 3), 1), (ps, ORANGE, (5, 3), 1), (g.up, PICK, None, 2)):
             a = math.radians(phi)
             c.create_line(px, py, px + R * k * math.sin(a), py + R * k * math.cos(a), fill=col, width=w, dash=dash)
         c.create_text(px - 6, py + 70, text=f"{R:.1f} mm", fill=MUTED, font=f, anchor="e")
-        c.create_text(px - 4, py + R * k + 8, text="0°", fill=MUTED, font=f, anchor="e")
-        c.create_text(4, 172, anchor="nw", font=f, fill=PICK, text=f"Clear {clear:.0f}°")
-        c.create_text(4, 184, anchor="nw", font=f, fill=ORANGE, text=f"Strum {strum:.0f}°")
+        c.create_text(4, 172, anchor="nw", font=f, fill=PICK, text=f"lifted {g.up:.1f}°")
+        c.create_text(4, 184, anchor="nw", font=f, fill=ORANGE, text=f"strum {ps:.1f}°")
         c.create_line(150, 6, 150, 194, fill=LINE)
 
-        # tip close up, three strings
-        zx, base = 305, 150         # middle string x, lowest tip height
-        z = min(190 / (2.4 * sp), 110 / max(lift(clear), 1))  # px per mm
+        # tip close up
+        zx, base = 300, 150
+        z = min(190 / (2.4 * sp), 105 / max(g.lift, 1))  # px per mm
         Y = lambda h: base - h * z   # noqa: E731
         Xz = lambda t: zx + t * z    # noqa: E731
-        c.create_text(160, 6, anchor="nw", font=f, fill=MUTED, text=f"tip close up, {z / k:.0f}x")
-        levels = sorted(((0, MUTED, "lowest tip"), (lift(strum), ORANGE, f"strum {lift(strum):.1f} mm"),
-                         (lift(clear), PICK, f"lifted {lift(clear):.1f} mm")), key=lambda v: v[0])
+        levels = sorted(((0, MUTED, "lowest tip"), (g.strum_h, ORANGE, f"Strum {g.strum_h:.2f}"),
+                         (g.floor, GREEN, f"Floor {g.floor:.2f}"), (g.lift, PICK, f"Lift {g.lift:.2f}")),
+                        key=lambda v: v[0])
         ly = 1e9
         for h, col, txt in levels:  # labels stacked upward so they never overlap
             c.create_line(205, Y(h), 405, Y(h), fill=col, dash=(2, 3))
             ly = min(Y(h), ly - 11)
             c.create_text(203, ly, anchor="e", font=f, fill=col, text=txt)
-        sy = 1.0  # strings drawn just above the lowest tip
+        sy = (g.floor + g.lift) / 2  # where the strings have to sit for plucks to catch them
         for i in (-1, 0, 1):
             c.create_oval(Xz(i * sp) - 4, Y(sy) - 4, Xz(i * sp) + 4, Y(sy) + 4, fill=STRING, outline="")
-        c.create_line(Xz(0), Y(sy) + 14, Xz(sp), Y(sy) + 14, fill=STRING, arrow="both")
-        c.create_text(Xz(sp / 2), Y(sy) + 22, font=f, fill=STRING, text=f"{sp:.1f} mm")
+        c.create_text(Xz(0), Y(0) + 14, font=f, fill=STRING, text="strings must sit between Floor and Lift")
 
-        a = width * sp / 2
-        top = lift(clear)
-        if shape == "smooth":
-            pts = [(-a * math.cos(math.pi * i / 24), max(top - dip * math.sin(math.pi * i / 24), 0)) for i in range(25)]
-        else:
-            bot = lift(low)
-            if shape == "v":
-                pts = [(-a, top), (0, bot), (a, top)]
-            elif shape == "square":
-                pts = [(-a, top), (-a, bot), (a, bot), (a, top)]
-            else:
-                pts = [(-a * math.cos(math.pi * i / 12), bot + (top - bot) * (1 - math.sin(math.pi * i / 12)))
-                       for i in range(13)]
-        c.create_line(*[v for t, h in pts for v in (Xz(t), Y(h))], fill=GREEN, width=2, arrow="last")
-        wy = Y(top) - 10
+        g.side = 1
+        segs = g.segments(0.0, 1)
+        pts = [seg(i / 24) for seg in segs for i in range(25)]
+        c.create_line(*[v for t, phi in pts for v in (Xz(t), Y(g.height(phi)))], fill=GREEN, width=2, arrow="last")
+        a = g.width * sp / 2
+        wy = Y(g.lift) - 10
         c.create_line(Xz(-a), wy, Xz(a), wy, fill=GREEN, arrow="both")
-        c.create_text(Xz(0), wy - 8, font=f, fill=GREEN, text=f"Width {width:.2f} = {2 * a:.1f} mm")
-        if shape == "smooth":
-            bh = max(top - dip, 0)
-            c.create_line(Xz(-a) - 12, Y(top), Xz(-a) - 12, Y(bh), fill=GREEN, arrow="both")
-            c.create_text(Xz(-a) - 16, Y((top + bh) / 2), anchor="e", font=f, fill=GREEN, text=f"Dip {dip:.1f}")
-        elif shape != "v" or low:
-            c.create_text(Xz(0), Y(lift(low)) + 30, font=f, fill=GREEN, text=f"Pluck {low:.0f}°")
+        c.create_text(Xz(0), wy - 8, font=f, fill=GREEN, text=f"Width {g.width:.2f} = {2 * a:.1f} mm")
+        v, T = g.string_speed()
+        flip = g._duration(lambda e: (0.0, g.up * (1 - 2 * e)))
+        c.create_text(160, 6, anchor="nw", font=f, fill=MUTED,
+                      text=f"pluck {T * 1000:.0f} ms, crosses the string at {v:.0f} mm/s\n"
+                           f"lean flip {flip * 1000:.0f} ms. At speed {speed:.2f}")
 
     def run_demo(self, name):
         if not self.need_hold():

@@ -2,11 +2,12 @@
 
 port: ""                   # COM3 or similar. Blank picks the first port
 
-limits:                    # sent at connect. The SERVO42Cs follow up to about 4500 steps/s (250 mm/s of belt)
+limits:                    # sent at connect. Each is scaled by the speed slider
   vx: 300                  # carriage, mm/s
   ax: 6000                 # carriage, mm/s^2
   vphi: 1200               # pick, deg/s
   aphi: 24000              # pick, deg/s^2
+  vbelt: 250               # mm/s of belt the SERVO42Cs keep up with. Streamed paths stay under it
 
 signs: [1, -1, -1]         # motor A, motor B, pick direction. Flip direction in the GUI changes the last
 travel: 125                # mm, until the far end is set in the GUI
@@ -18,19 +19,19 @@ uart:                      # SERVO42C settings. Scan in the GUI finds them
   baud_b: 19200
   addr_b: e1
 
-gestures:
-  clear_angle: 30          # pick tilt where the tip misses every string, deg
-  strum_angle: 12          # shallower tilt that drags across all six, deg
-  string_margin: 6         # mm past the outer strings when strumming
-  string_spacing: 10.5     # mm, only used until the strings are taught
-  tip_radius: 51.6         # pulley center difference, mm from the pulley center to the pick tip
-  pluck_shape: u           # smooth, u, square or v around each string
-  pluck_dip: 3             # smooth only. mm the tip drops below its lifted height
-  pluck_time: 0.15         # smooth only. seconds for one U at full velocity
-  ready_wait: 1.0          # seconds to pause past the highest string before the first pluck
+gestures:                  # heights are mm above the lowest point the tip can reach (pick straight down)
+  lift_mm: 2.5             # tip height travelling between strings and at each end of a pluck
+  pluck_floor: 0           # tip height at the bottom of a pluck
+  strum_mm: 0.3            # tip height while strumming
+  pluck_shape: u           # u or square
+  pluck_lean: lead         # lead, hop, trail or fixed. See the Lean tooltip
   pluck_width: 0.6         # how far the tip sweeps, as a fraction of string spacing
-  pluck_depth: 0           # pick angle at the bottom of a pluck, deg. Raise it if the tip digs in
-  end_zone: 30             # mm at each end where a tilted pick can hit the frame. Demos stay out
+  pluck_time: 0            # seconds for one pluck at full velocity. 0 is as fast as the limits allow
+  tip_radius: 51.6         # pulley center difference, mm from the pulley center to the pick tip
+  string_margin: 6         # mm past the outer strings for strums, parking and flips
+  string_spacing: 10.5     # mm, only used until the strings are taught
+  ready_wait: 1.0          # seconds to pause past the highest string before the first pluck
+  end_zone: 30             # mm at each end the sweep and weave demos stay out of
 
 midi:
   input: loopMIDI          # input port name, or part of it

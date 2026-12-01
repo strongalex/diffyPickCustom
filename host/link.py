@@ -52,6 +52,7 @@ class Link:
         self.steps = self.enc = None
         self.uart_ok = False
         self.travel = 125.0
+        self.speed = 1.0                   # the SPEED slider, which scales every limit
         self.alive = True
         self.recorder = recorder
         self.ready = threading.Event()
@@ -135,6 +136,8 @@ class Link:
                 raise RobotError(f"no reply to {parts[0]}") from None
         if r.startswith("ERR"):
             raise RobotError(f"{parts[0]}: {r[4:]}")
+        if parts[0] == "SPEED":
+            self.speed = float(parts[1])
         return r[3:]
 
     # ------------------------------------------------------------ commands
