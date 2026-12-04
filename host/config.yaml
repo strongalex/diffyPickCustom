@@ -27,6 +27,7 @@ gestures:                  # heights are mm, measured from each string's top (Se
   pluck_shape: u           # low, u or square. See the Path tooltip
   pluck_lean: lead         # lead, hop, trail or fixed. See the Lean tooltip
   pluck_width: 0.6         # how far the tip sweeps, as a fraction of string spacing
+  tilt_trim: 0.4           # degrees of tilt added against each 100 mm/s of carriage speed. Evens out left and right plucks
   pluck_time: 0            # seconds for one pluck at full velocity. 0 is as fast as the limits allow
   tip_radius: 51.6         # pulley center difference, mm from the pulley center to the pick tip
   string_margin: 6         # mm past the outer strings for strums, parking and flips

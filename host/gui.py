@@ -968,6 +968,8 @@ class App:
         if tilted:
             self.cal.setdefault("string_heights", {})[n] = top
         msg = [] if height_only else [f"string {n} at {tip:.2f} mm"]
+        if tilted and g.lean_mode in ("hop", "fixed") and (1 if self.link.pose[1] > 0 else -1) != g.play_side():
+            msg.append("leaning the other way from how it plays, so the height may be off. Go to puts it on the right side")
         msg.append(f"top {top:.2f} mm" if tilted else "height unchanged, tilt until the tip rests on the string")
         self.log_line(", ".join(msg))
         self.mark_dirty()
@@ -1304,11 +1306,15 @@ class App:
                       text="unlocked" if self.unlocked else f"{travel:.0f} mm")
 
         # strings and scale
-        rx = X(float(merged(self.cfg, self.cal, "gestures").get("tip_radius", 25))) - X(0)  # tip radius to scale
-        sy = ry + arm * 0.93
+        gs = merged(self.cfg, self.cal, "gestures")
+        rmm = float(gs.get("tip_radius", 25))
+        rx = X(rmm) - X(0)  # tip radius to scale
+        hs = self.cal.get("string_heights") or {}
         for n, sx in (self.cal.get("strings") or {}).items():
+            top = float(hs.get(n, hs.get(str(n), gs.get("string_height", 1.3))))
+            sy = ry + arm - top * arm / rmm + 4  # top of the string at its measured height
             c.create_oval(X(sx) - 4, sy - 4, X(sx) + 4, sy + 4, fill=STRING, outline="")
-            c.create_text(X(sx), sy + 14, text=str(n), fill=MUTED, font=("TkDefaultFont", 8))
+            c.create_text(X(sx), ry + arm + 14, text=str(n), fill=MUTED, font=("TkDefaultFont", 8))
         c.create_line(X(0), ty - 8, X(travel), ty - 8, fill=LINE)
         for mm in range(0, int(travel) + 1, 25 if travel <= 300 else 50):
             c.create_line(X(mm), ty - 12, X(mm), ty - 4, fill=MUTED)

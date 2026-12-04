@@ -126,6 +126,7 @@ class Guitar:
         self.width = float(g.get("pluck_width", 0.6))
         self.pluck_time = float(g.get("pluck_time", 0))
         self.ready_wait = float(g.get("ready_wait", 1.0))
+        self.tilt_trim = float(g.get("tilt_trim", 0.4))
         self.lean_mode = str(g.get("pluck_lean", "lead")).lower()  # lead, trail or fixed
         self.lim = merged(cfg, cal, "limits")
         self.strings = {int(k): float(v) for k, v in (cal.get("strings") or {}).items()}
@@ -288,7 +289,11 @@ class Guitar:
             for j in range(2):
                 w = (d1[i][j] + f * (d1[i + 1][j] - d1[i][j])) * ed
                 lead.append(w * abs(w) / (2 * acc[j]))
-            self.link.target(self.carriage_x(tip, phi) + lead[0], phi + lead[1])
+            lead.append(d1[i][0] + f * (d1[i + 1][0] - d1[i][0]))
+            lead[2] *= ed
+            # one driver trails the other by about 2 ms, which tips the pick with carriage speed
+            trim = -self.tilt_trim * lead[2] / 100.0 if len(lead) > 2 else 0.0
+            self.link.target(self.carriage_x(tip, phi) + lead[0], phi + lead[1] + trim)
             time.sleep(0.005)
         return T0 * scale
 
@@ -377,22 +382,31 @@ class Guitar:
         self._travel(park)
         if self.lean_mode in ("lead", "trail"):
             want = -1 if self.lean_mode == "lead" else 1  # the first pluck heads left
-        else:  # hop and fixed keep one side all the way. Left leaning unless the carriage can't
-            now, self.side = self.side, -1
-            want = self.lean()
-            self.side = now
+        else:
+            want = self.play_side()
         self.flip(park, want)
         if pause:
             time.sleep(self.ready_wait)
         self.tip = park
 
+    def play_side(self):
+        """The lean hop and fixed play with. Left leaning unless the carriage can't."""
+        now, self.side = self.side, -1
+        want = self.lean()
+        self.side = now
+        return want
+
     def hover(self, string):
-        """Tip resting right on top of a string, at the height Set recorded, to check where it is."""
+        """Tip resting right on top of a string, at the height Set recorded, to check where it is. Uses the
+        lean the robot plays with, so a small pick zero error cancels between setting and playing."""
         if self.tip is None:
             self.lift_here()
         xs = self.strings[string]
-        if not self._fits(xs, self.side * self.up) and self._fits(xs, -self.side * self.up):
-            self.flip(self._flip_spot(xs), -self.side)  # this lean cannot reach it, so change over in a gap first
+        want = self.play_side()
+        if not self._fits(xs, want * self.up):
+            want = -want
+        if want != self.side:
+            self.flip(self._flip_spot(xs), want)  # change lean in a gap, clear of the strings
         self._travel(xs)
         up, on = self.side * self.up, self.side * self.deg(self.heights[string])
         self._stream(lambda e: (xs, up + (on - up) * e))
