@@ -1,0 +1,17 @@
+Outer Wilds Theme
+
+OUTER WILDS MAIN THEME (Standard: 6=E 5=A 4=D 3=G 2=B 1=e | ~90 BPM | 4/4)
+
+[Intro - x2] (1 pluck per beat)
+Bar 1: 4(D)  - 3(G)  - 2(B)  - 3(G)
+
+[Main Motif - x2] (1 pluck per beat)
+Bar 1: 3(G)  - 2(B)  - 4(D)  - 1(e)
+Bar 2: 1(e)  - 4(D)  - 2(B)  - 5(A)
+Bar 3: 3(G)  - 2(B)  - 4(D)  - 3(G)
+Bar 4: Strum 4-3-2 (2 beats) - Strum 3-2-1 (2 beats)
+
+[Outro]
+Bar 1: Strum 4-3-2 (3 beats) - 5(A) (1 beat)
+Bar 2: Strum 3-2-1 (4 beats)
+Bar 3: Slow Strum 6-1 (let ring)

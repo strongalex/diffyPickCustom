@@ -149,6 +149,7 @@ class Link:
 
     def enable(self, on):
         self.cmd("EN", int(on))
+        self.enabled = bool(on)
         if not on:
             self.homed = self.zeroed = False
 

@@ -19,11 +19,12 @@ uart:                      # SERVO42C settings. Scan in the GUI finds them
   baud_b: 19200
   addr_b: e1
 
-gestures:                  # heights are mm above the lowest point the tip can reach (pick straight down)
-  lift_mm: 2.5             # tip height travelling between strings and at each end of a pluck
-  pluck_floor: 0           # tip height at the bottom of a pluck
-  strum_mm: 0.3            # tip height while strumming
-  pluck_shape: u           # u or square
+gestures:                  # heights are mm, measured from each string's top (Set records it)
+  clear_mm: 1.2            # tip above the highest string top while travelling and at each end of a pluck
+  dig_mm: 1.3              # tip below a string's top at the bottom of a pluck on it
+  strum_dig_mm: 1.0        # tip below the string tops while strumming
+  string_height: 1.3       # string top above the lowest tip point, for strings whose height is not measured
+  pluck_shape: u           # low, u or square. See the Path tooltip
   pluck_lean: lead         # lead, hop, trail or fixed. See the Lean tooltip
   pluck_width: 0.6         # how far the tip sweeps, as a fraction of string spacing
   pluck_time: 0            # seconds for one pluck at full velocity. 0 is as fast as the limits allow
@@ -32,6 +33,8 @@ gestures:                  # heights are mm above the lowest point the tip can r
   string_spacing: 10.5     # mm, only used until the strings are taught
   ready_wait: 1.0          # seconds to pause past the highest string before the first pluck
   end_zone: 30             # mm at each end the sweep and weave demos stay out of
+
+tuning: E2 A2 D3 G3 B3 E4     # how the guitar is strung, low string first. MIDI songs use it to pick strings
 
 midi:
   input: loopMIDI          # input port name, or part of it

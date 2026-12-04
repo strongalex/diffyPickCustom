@@ -17,6 +17,7 @@ from tkinter.scrolledtext import ScrolledText
 import serial.tools.list_ports
 
 import guitar
+import pickzero
 from guitar import Demos, Guitar, MidiIn, merged
 from link import Recorder, RobotError
 
@@ -32,27 +33,43 @@ TIPS = {
     "status": "Work down this tab in order.",
     "uart": "Reads the encoders for the dashed outline. Untick if unplugged.",
     "drivers": "Free drive turns the motors off so everything moves by hand.",
-    "pick": PICK_ZERO,
+    "pick": PICK_ZERO + " Set it by eye and press Set pick zero here, or press Find hard stops. That swings the "
+            "pick slowly into both stops and zeros halfway, so park the carriage where the pick swings clear of the "
+            "strings and the frame first. It then teaches the encoders, and from then on every Hold reads the pick "
+            "angle from them, even after a power cycle. Teach encoders does the same after a zero by eye. "
+            "Both need a passing UART test and the newer firmware.",
     "carriage": "Unlock, jog to the end of travel, then Set far end here.",
-    "jog": "Arrow keys jog. Shift for bigger steps.",
-    "strings": "Jog the tip over a string with the pick straight down, then Set here. If they all drift from home "
-               "together, Shift all moves every string by the same amount. To here moves them all so the chosen "
-               "string is under the tip.",
-    "angles": "All heights are mm above the lowest point the tip can reach, which is the pick straight down. "
-              "Strings sit somewhere between Floor and Lift. The diagram shows how long one pluck takes.",
+    "jog": "Left and right jog the carriage. Up and down raise and lower the tip, with the carriage keeping it "
+           "over the same spot. Shift for bigger steps. Tip height needs the pick zeroed.",
+    "strings": "Go to rests the tip right on top of the string, which shows how far off it is. Tilt the pick until "
+               "the tip rests on top of a string, then Set here. That records where the "
+               "string is and how high its top sits. With the pick straight down, Set here records only where it "
+               "is. Set height records only the height. If they all drift from home together, Shift all moves "
+               "every string by the same amount. To here moves them all so the chosen string is under the tip.",
+    "angles": "Heights are measured from each string's top, so every string gets the same pluck even if they sit "
+              "at different heights. The diagram shows a middle string and how long one pluck takes.",
     "radius": "Type it in, or measure. Put the tip over a string with the pick straight down and press Mark straight. "
               "Tilt the pick 20 degrees or more, jog the carriage until the tip is over the same string, "
               "then press Mark tilted.",
     "demos": "Needs homing and pick zero first.",
+    "songs": "Songs are .txt tabs or .mid files in the songs folder. A tab's Bar lines list plucks like 4(D) and strums "
+             "like Strum 4-3-2 (2 beats). Slow Strum drags slowly, and a header like [Chorus - x2] repeats its bars. "
+             "A MIDI file's notes go to the string tuned closest to each one, so set Tuning to how the guitar is strung, "
+             "low string first. A chord strums from its lowest string to its highest. Chords roll plucks just a "
+             "chord's own strings one after another instead, so the strings between them stay quiet. The log says "
+             "how many notes landed on their own string.",
     "midi": "Create a port in loopMIDI and send an Ableton track to it.",
 }
 FIELD_TIPS = {
-    "Lift": "Tip height while travelling between strings and at the start and end of every pluck. "
-            "Set it just high enough that nothing touches when the pick passes over the strings.",
-    "Floor": "Tip height at the bottom of every pluck. Lower digs in more. Raise it if the tip catches too hard.",
-    "Strum": "Tip height while dragging across all six strings for a strum.",
-    "Path": "Shape the tip follows under each string. u is one smooth curve and the fastest. "
-            "square goes straight down beside the string, across at Floor, and straight up.",
+    "Clear": "How far the tip stays above the highest string top while travelling, and at the start and end "
+             "of every pluck. Just enough that nothing touches when the pick passes over the strings.",
+    "Dig": "How far the tip goes below each string's top at the bottom of a pluck. More digs in harder and "
+           "plays louder. Less if the tip catches.",
+    "Strum dig": "How far the tip goes below the string tops while dragging across all six for a strum.",
+    "Path": "How the tip gets to each string and under it. low keeps the tip down in the gaps and lifts it only to "
+            "pass over a string it should not play, so a repeated note or the next string the same way is a quick "
+            "slide. It is the fastest by far. u lifts after every pluck and dips under the string in one curve. "
+            "square goes straight down beside the string, across, and straight up.",
     "Lean": "Which way the pick tilts during a pluck. lead points the tip the way it is sweeping and flips the tilt "
             "in the gap next to the string when the direction changes. hop never flips. It always sweeps the way "
             "the tip leans and travels over the string to its far side when it has to, which is faster. trail "
@@ -143,6 +160,7 @@ class App:
         self.trail = []
         self.prev = {"h": False, "z": False, "pose": None, "still": 0}
         self.jog_target, self.jog_time = None, 0.0
+        self.jog_side = -1  # which way the pick leans when a height jog lifts it from straight down
         self.midi = None
         self._build()
         self.refresh_ports()
@@ -219,14 +237,42 @@ class App:
         self._build_jog(nb)
         self._build_play(nb)
 
-        keys = {"<Left>": (-1, 0), "<Right>": (1, 0), "<Up>": (0, 1), "<Down>": (0, -1),
-                "<Shift-Left>": (-10, 0), "<Shift-Right>": (10, 0), "<Shift-Up>": (0, 5), "<Shift-Down>": (0, -5)}
+        keys = {"<Left>": (-1, 0), "<Right>": (1, 0), "<Shift-Left>": (-10, 0), "<Shift-Right>": (10, 0)}
         for key, (dx, dphi) in keys.items():
             self.root.bind(key, lambda e, dx=dx, dphi=dphi: self.key_jog(e, dx, dphi))
+        for key, dy in (("<Up>", 0.1), ("<Down>", -0.1), ("<Shift-Up>", 0.5), ("<Shift-Down>", -0.5)):
+            self.root.bind(key, lambda e, dy=dy: self.key_jog(e, 0, 0, dy))
+
+    def _scroll_tab(self, nb, text):
+        """A notebook tab that scrolls when its contents are taller than the window."""
+        outer = ttk.Frame(nb)
+        nb.add(outer, text=text)
+        cv = tk.Canvas(outer, bg=BG, highlightthickness=0, yscrollincrement=20)
+        sb = ttk.Scrollbar(outer, orient="vertical", command=cv.yview)
+        cv.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        cv.pack(side="left", fill="both", expand=True)
+        f = ttk.Frame(cv, padding=8)
+        win = cv.create_window(0, 0, window=f, anchor="nw")
+        f.bind("<Configure>", lambda e: cv.configure(scrollregion=cv.bbox("all")))
+        cv.bind("<Configure>", lambda e: cv.itemconfigure(win, width=e.width))
+
+        def wheel(e):
+            try:
+                w = self.root.winfo_containing(e.x_root, e.y_root)
+            except (KeyError, tk.TclError):
+                return
+            while w is not None and w is not cv:
+                w = w.master
+            if w is None or f.winfo_reqheight() <= cv.winfo_height():
+                return
+            cv.yview_scroll(-3 if (e.num == 4 or e.delta > 0) else 3, "units")
+        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.root.bind_all(ev, wheel, add="+")
+        return f
 
     def _build_setup(self, nb):
-        f = ttk.Frame(nb, padding=8)
-        nb.add(f, text="Setup")
+        f = self._scroll_tab(nb, "Setup")
         ck = self._frame(f, "Status", "status")
         ck.pack_configure(pady=0)
         self.check = {}
@@ -255,6 +301,8 @@ class App:
 
         p = self._frame(f, "3. Pick zero", "pick")
         self._buttons(p, (("Set pick zero here", self.do_pick_zero), ("Flip direction", self.do_flip)))
+        self._buttons(p, (("Find hard stops", self.do_find_stops), ("Teach encoders", self.do_teach_enc),
+                          ("Pick from encoders", self.do_enc_pick)))
 
         c = self._frame(f, "4. Carriage", "carriage")
         self._buttons(c, (("Home on switch", self.do_home), ("Unlock far end", self.do_unlock),
@@ -268,6 +316,10 @@ class App:
         r = self._row(c)
         for d in (-10, -1, -0.1, 0.1, 1, 10):
             ttk.Button(r, text=f"{d:+g}", width=5, command=lambda d=d: self.jog(d, 0)).pack(side="left", padx=1)
+        h = self._frame(f, "Tip height, mm", "jog")
+        r = self._row(h)
+        for d in (-1, -0.5, -0.1, 0.1, 0.5, 1):
+            ttk.Button(r, text=f"{d:+g}", width=5, command=lambda d=d: self.jog_y(d)).pack(side="left", padx=1)
         p = self._frame(f, "Pick, degrees", "jog")
         r = self._row(p)
         for d in (-5, -1, -0.2, 0.2, 1, 5):
@@ -288,15 +340,17 @@ class App:
                  highlightthickness=0, sliderrelief="flat").pack(fill="x")
 
     def _build_play(self, nb):
-        f = ttk.Frame(nb, padding=8)
-        nb.add(f, text="Play")
+        f = self._scroll_tab(nb, "Play")
         s = self._frame(f, "Strings", "strings")
         r = self._row(s)
         ttk.Label(r, text="String").pack(side="left")
         self.string_var = tk.StringVar(value="6")
         ttk.Combobox(r, textvariable=self.string_var, values=[str(n) for n in range(6, 0, -1)], width=3,
                      state="readonly").pack(side="left", padx=4)
-        for text, cmd in (("Go to", self.go_string), ("Set here", self.set_string), ("Pluck", self.pluck_string)):
+        for text, cmd in (("Go to", self.go_string), ("Pluck", self.pluck_string)):
+            ttk.Button(r, text=text, command=cmd).pack(side="left", padx=(0, 4))
+        r = self._row(s)
+        for text, cmd in (("Set here", self.set_string), ("Set height", lambda: self.set_string(height_only=True))):
             ttk.Button(r, text=text, command=cmd).pack(side="left", padx=(0, 4))
         r = self._row(s)
         ttk.Label(r, text="Shift all").pack(side="left")
@@ -308,14 +362,13 @@ class App:
 
         a = self._frame(f, "Pluck and strum", "angles")
         g = guitar.gestures(self.cfg, self.cal)
-        self.lift_var = tk.DoubleVar(value=float(g.get("lift_mm", 2.5)))
-        self.strum_h_var = tk.DoubleVar(value=float(g.get("strum_mm", 0.3)))
-        self.floor_var = tk.DoubleVar(value=float(g.get("pluck_floor", 0)))
+        self.clear_var = tk.DoubleVar(value=float(g.get("clear_mm", 1.2)))
+        self.dig_var = tk.DoubleVar(value=float(g.get("dig_mm", 1.3)))
+        self.strum_dig_var = tk.DoubleVar(value=float(g.get("strum_dig_mm", 1.0)))
         self.width_var = tk.DoubleVar(value=float(g.get("pluck_width", 0.6)))
         self.radius_var = tk.DoubleVar(value=float(g.get("tip_radius", 51.6)))
         r = self._row(a)
-        for label, var, lo, hi, inc in (("Lift", self.lift_var, 0.5, 13, 0.25), ("Floor", self.floor_var, 0, 12, 0.25),
-                                        ("Strum", self.strum_h_var, 0, 12, 0.1)):
+        for label, var, lo, hi, inc in (("Clear", self.clear_var, 0.2, 10, 0.1), ("Dig", self.dig_var, 0, 5, 0.1)):
             self._label(r, label)
             sb = ttk.Spinbox(r, textvariable=var, from_=lo, to=hi, increment=inc, width=5, command=self.angles_changed)
             sb.pack(side="left", padx=(4, 10))
@@ -324,7 +377,7 @@ class App:
         r = self._row(a)
         self._label(r, "Path")
         self.shape_var = tk.StringVar(value=str(g.get("pluck_shape", "u")))
-        cb = ttk.Combobox(r, textvariable=self.shape_var, values=["u", "square"], width=7, state="readonly")
+        cb = ttk.Combobox(r, textvariable=self.shape_var, values=["low", "u", "square"], width=7, state="readonly")
         cb.pack(side="left", padx=(4, 10))
         cb.bind("<<ComboboxSelected>>", lambda e: self.angles_changed())
         self._label(r, "Lean")
@@ -333,7 +386,8 @@ class App:
         cb.pack(side="left", padx=(4, 10))
         cb.bind("<<ComboboxSelected>>", lambda e: self.angles_changed())
         r = self._row(a)
-        for label, var, lo, hi, inc in (("Width", self.width_var, 0.2, 1.0, 0.05),):
+        for label, var, lo, hi, inc in (("Width", self.width_var, 0.2, 1.0, 0.05),
+                                        ("Strum dig", self.strum_dig_var, 0, 5, 0.1)):
             self._label(r, label)
             sb = ttk.Spinbox(r, textvariable=var, from_=lo, to=hi, increment=inc, width=5, command=self.angles_changed)
             sb.pack(side="left", padx=(4, 10))
@@ -363,6 +417,35 @@ class App:
             r = self._row(d)
             for n in names[i:i + 3]:
                 ttk.Button(r, text=n.capitalize(), width=12, command=lambda n=n: self.run_demo(n)).pack(side="left", padx=1)
+
+        so = self._frame(f, "Songs", "songs")
+        r = self._row(so)
+        self.song_var = tk.StringVar(value=next((p.name for p in guitar.song_files()), ""))
+        self.song_box = ttk.Combobox(r, textvariable=self.song_var, values=[p.name for p in guitar.song_files()],
+                                     width=20, state="readonly", postcommand=self.refresh_songs)
+        self.song_box.pack(side="left")
+        self.song_box.bind("<<ComboboxSelected>>", lambda e: self.song_selected())
+        ttk.Label(r, text="BPM").pack(side="left", padx=(8, 0))
+        self.bpm_var = tk.DoubleVar(value=90)
+        ttk.Spinbox(r, textvariable=self.bpm_var, from_=20, to=240, increment=5, width=5).pack(side="left", padx=4)
+        ttk.Button(r, text="Play", command=self.play_song).pack(side="left", padx=(4, 0))
+        r = self._row(so)
+        ttk.Label(r, text="Tuning").pack(side="left")
+        self.tuning_var = tk.StringVar(value=str(merged(self.cfg, self.cal, "tuning") or guitar.STANDARD))
+        e = ttk.Entry(r, textvariable=self.tuning_var, width=22)
+        e.pack(side="left", padx=4)
+        e.bind("<Return>", lambda ev: self.tuning_changed())
+        e.bind("<FocusOut>", lambda ev: self.tuning_changed())
+        ttk.Button(r, text="Standard", command=lambda: (self.tuning_var.set(guitar.STANDARD),
+                                                        self.tuning_changed())).pack(side="left")
+        r = self._row(so)
+        ttk.Label(r, text="Chords").pack(side="left")
+        self.chords_var = tk.StringVar(value=str(self.cal.get("song_chords", "strum")))
+        cb = ttk.Combobox(r, textvariable=self.chords_var, values=["strum", "roll"], width=7, state="readonly")
+        cb.pack(side="left", padx=4)
+        cb.bind("<<ComboboxSelected>>", lambda e: (self.cal.__setitem__("song_chords", self.chords_var.get()),
+                                                   self.mark_dirty()))
+        self.song_selected()
 
         m = self._frame(f, "MIDI from Ableton", "midi")
         r = self._row(m)
@@ -642,12 +725,25 @@ class App:
             self.after_hold()
 
     def after_hold(self):
-        """Nudge the carriage 1 mm and back so the encoder outline learns each encoder's direction."""
+        """Take the pick angle from the encoders if they were taught. Then nudge the carriage 1 mm and back
+        so the encoder outline learns each encoder's direction."""
         lk = self.link
-        if not lk or not lk.enabled or not lk.uart_ok or self.enc.learned():
+        if not lk or not lk.enabled or not lk.uart_ok:
+            return
+        auto = bool(self.cal.get("enc_ref")) and not lk.zeroed
+        if not auto and self.enc.learned():
             return
 
         def work():
+            if auto:
+                try:
+                    phi = pickzero.zero_from_encoders(lk, self.cal)
+                    self.enc.reset()
+                    self.log_line(f"pick angle from the encoders, {phi:+.2f} deg")
+                except RobotError as e:
+                    self.log_line(f"pick from encoders failed. {e}")
+            if self.enc.learned():
+                return
             t0 = time.time()
             while self.enc.ref is None and time.time() - t0 < 3:
                 time.sleep(0.05)
@@ -655,7 +751,7 @@ class App:
             lk.move(x + 1, phi, speed=0.3)
             lk.move(x, phi, speed=0.3)
 
-        self.run_bg("encoder nudge", work, retry=True)
+        self.run_bg("pick from encoders" if auto else "encoder nudge", work, retry=True)
 
     def do_pick_zero(self):
         if not self.need_hold():
@@ -669,6 +765,68 @@ class App:
             self.log_line("pick zero set")
         except RobotError as e:
             self.error(str(e))
+
+    def do_find_stops(self):
+        if not self.need_hold():
+            return
+        if not self.link.uart_ok:
+            return messagebox.showinfo("Diffy pick", "Find hard stops needs a passing UART test.")
+        if not messagebox.askokcancel("Diffy pick", "The pick will swing slowly into both hard stops right here. "
+                                      "Can it swing freely, clear of the strings and the frame?"):
+            return
+
+        def work():
+            pickzero.find_stops(self.link, log=self.log_line, cancel=self.cancel)
+            self.enc.reset()
+            try:
+                self.teach_encoders()
+            except RobotError as e:
+                self.log_line(f"teaching the encoders failed. {e}")
+        self.run_bg("find hard stops", work, self.save)
+
+    def teach_encoders(self):
+        ref = pickzero.teach(self.link, self.cal)
+        self.log_line(f"encoders taught, {ref['cpr']} counts per turn. Every Hold now reads the pick angle from them")
+
+    def do_teach_enc(self):
+        if not self.need_hold():
+            return
+        if not (self.link.uart_ok and self.link.zeroed):
+            return messagebox.showinfo("Diffy pick", "Teaching the encoders needs a passing UART test and the "
+                                       "pick zeroed. It tilts the pick 5 degrees and back, so keep it clear of "
+                                       "the strings.")
+        self.run_bg("teach encoders", self.teach_encoders, self.save)
+
+    def do_enc_pick(self):
+        if not self.need_hold():
+            return
+        if not self.cal.get("enc_ref"):
+            return messagebox.showinfo("Diffy pick", "Teach the encoders once first.")
+
+        def work():
+            phi = pickzero.zero_from_encoders(self.link, self.cal)
+            self.enc.reset()
+            self.log_line(f"pick angle from the encoders, {phi:+.2f} deg")
+        self.run_bg("pick from encoders", work)
+
+    def check_belts(self):
+        """After homing, compare the carriage with the encoders to catch a skipped belt tooth."""
+        lk = self.link
+        if not (self.cal.get("enc_ref") and lk.uart_ok):
+            return
+        try:
+            dx = pickzero.after_home(lk, self.cal)
+        except RobotError as e:
+            return self.log_line(f"belt check skipped. {e}")
+        if dx is None:
+            self.log_line("encoders taught the carriage too. Each homing now checks the belts")
+            self.root.after(0, self.mark_dirty)
+        elif abs(dx) > pickzero.SKIP_MM:
+            self.error(f"The encoders put the carriage {dx:+.2f} mm from where homing did. A belt probably "
+                       "skipped a tooth, so the pick angle from the encoders is off too. Zero the pick again "
+                       "and press Teach encoders.")
+        else:
+            self.log_line(f"belts match the encoders within {abs(dx):.2f} mm")
 
     def do_flip(self):
         if not self.need_link():
@@ -686,7 +844,10 @@ class App:
 
     def do_home(self):
         if self.need_hold():
-            self.run_bg("home carriage", self.link.home, self.enc.reset)
+            def work():
+                self.link.home()
+                self.check_belts()
+            self.run_bg("home carriage", work, self.enc.reset)
 
     def do_unlock(self):
         if not self.need_hold():
@@ -737,9 +898,37 @@ class App:
         except RobotError as e:
             self.log_line(f"jog: {e}")
 
-    def key_jog(self, event, dx, dphi):
+    def jog_y(self, dy):
+        """Raise or lower the tip by dy mm, with the carriage keeping it over the same spot."""
+        lk = self.link
+        if not lk or not lk.pose or not lk.enabled:
+            return
+        if not lk.zeroed:
+            return self.log_line("zero the pick first, so the tip height is known")
+        try:
+            R = float(self.radius_var.get())
+        except (tk.TclError, ValueError):
+            return
+        now = time.time()
+        x, phi = self.jog_target if self.jog_target and now - self.jog_time < 1.0 else lk.pose
+        if abs(phi) > 0.05:
+            self.jog_side = 1 if phi > 0 else -1
+        tip = x + R * math.sin(math.radians(phi))
+        h = R * (1 - math.cos(math.radians(phi))) + dy
+        h = min(max(h, 0.0), R * (1 - math.cos(math.radians(guitar.PHI_MAX))))
+        new = self.jog_side * math.degrees(math.acos(1 - h / R))
+        self.jog_target, self.jog_time = (tip - R * math.sin(math.radians(new)), new), now
+        try:
+            lk.move(*self.jog_target, wait=False)
+        except RobotError as e:
+            self.log_line(f"jog: {e}")
+
+    def key_jog(self, event, dx, dphi, dy=0.0):
         if not isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Spinbox, ttk.Combobox)):
-            self.jog(dx, dphi)
+            if dy:
+                self.jog_y(dy)
+            else:
+                self.jog(dx, dphi)
 
     def go_to(self):
         if not self.need_hold():
@@ -756,8 +945,9 @@ class App:
         return Guitar(self.link, self.cfg, self.cal, log=self.log_line, cancel=self.cancel)
 
     def update_strings_label(self):
-        s = self.cal.get("strings") or {}
-        rows = [f"{n}: {float(s[n]):6.1f} mm" if n in s else f"{n}:   not set" for n in range(6, 0, -1)]
+        s, h = self.cal.get("strings") or {}, self.cal.get("string_heights") or {}
+        rows = [(f"{n}: {float(s[n]):6.1f} mm" if n in s else f"{n}:   not set ")
+                + (f" top {float(h[n]):4.2f}" if n in h else " top  -  ") for n in range(6, 0, -1)]
         self.strings_var.set("   ".join(rows[:3]) + "\n" + "   ".join(rows[3:]))
 
     def go_string(self):
@@ -765,14 +955,24 @@ class App:
             n = int(self.string_var.get())
             self.run_bg(f"go to {n}", lambda: self.guitar().hover(n))
 
-    def set_string(self):
-        if self.need_hold() and self.link.pose:
-            tip = round(self.guitar().tip_x(*self.link.pose), 2)
-            self.note("set_string", string=int(self.string_var.get()), tip=tip, x=self.link.pose[0],
-                      phi=self.link.pose[1])
-            self.cal.setdefault("strings", {})[int(self.string_var.get())] = tip
-            self.mark_dirty()
-            self.update_strings_label()
+    def set_string(self, height_only=False):
+        if not (self.need_hold() and self.link.pose):
+            return
+        g, n = self.guitar(), int(self.string_var.get())
+        tip, top = round(g.tip_x(*self.link.pose), 2), round(g.height(self.link.pose[1]), 2)
+        tilted = top >= 0.05  # straight down says nothing about the height
+        self.note("set_string", string=n, tip=tip, top=top, height_only=height_only, x=self.link.pose[0],
+                  phi=self.link.pose[1])
+        if not height_only:
+            self.cal.setdefault("strings", {})[n] = tip
+        if tilted:
+            self.cal.setdefault("string_heights", {})[n] = top
+        msg = [] if height_only else [f"string {n} at {tip:.2f} mm"]
+        msg.append(f"top {top:.2f} mm" if tilted else "height unchanged, tilt until the tip rests on the string")
+        self.log_line(", ".join(msg))
+        self.mark_dirty()
+        self.update_strings_label()
+        self.draw_diagram()
 
     def shift_strings(self, dx):
         s = self.cal.get("strings") or {}
@@ -827,15 +1027,15 @@ class App:
     def angles_changed(self):
         g = self.cal.setdefault("gestures", {})
         try:
-            lift, floor, strum, width, R = (float(v.get()) for v in (self.lift_var, self.floor_var, self.strum_h_var,
-                                                                     self.width_var, self.radius_var))
+            clear, dig, strum_dig, width, R = (float(v.get()) for v in (self.clear_var, self.dig_var, self.strum_dig_var,
+                                                                        self.width_var, self.radius_var))
         except (tk.TclError, ValueError):
             return  # half-typed number
         if not 5 <= R <= 120:
             return
-        for old in ("clear_angle", "strum_angle", "pluck_depth", "pluck_dip"):
+        for old in ("clear_angle", "strum_angle", "pluck_depth", "pluck_dip", "lift_mm", "pluck_floor", "strum_mm"):
             g.pop(old, None)
-        g.update(lift_mm=lift, pluck_floor=floor, strum_mm=strum, pluck_width=width, tip_radius=R,
+        g.update(clear_mm=clear, dig_mm=dig, strum_dig_mm=strum_dig, pluck_width=width, tip_radius=R,
                  pluck_shape=self.shape_var.get(), pluck_lean=self.lean_var.get())
         self.draw_diagram()
         self.mark_dirty()
@@ -845,8 +1045,8 @@ class App:
         c = self.diagram
         c.delete("all")
         try:
-            float(self.radius_var.get()), float(self.lift_var.get()), float(self.strum_h_var.get())
-            float(self.width_var.get()), float(self.floor_var.get())
+            float(self.radius_var.get()), float(self.clear_var.get()), float(self.strum_dig_var.get())
+            float(self.width_var.get()), float(self.dig_var.get())
         except (tk.TclError, ValueError):
             return
         speed = self.link.speed if self.link else float(self.speed_var.get())
@@ -874,18 +1074,21 @@ class App:
         z = min(190 / (2.4 * sp), 105 / max(g.lift, 1))  # px per mm
         Y = lambda h: base - h * z   # noqa: E731
         Xz = lambda t: zx + t * z    # noqa: E731
-        levels = sorted(((0, MUTED, "lowest tip"), (g.strum_h, ORANGE, f"Strum {g.strum_h:.2f}"),
-                         (g.floor, GREEN, f"Floor {g.floor:.2f}"), (g.lift, PICK, f"Lift {g.lift:.2f}")),
+        sy = g.string_h
+        levels = sorted(((0, MUTED, "lowest tip"), (g.strum_h, ORANGE, f"strum, dig {g.strum_dig:.2f}"),
+                         (g.floor, GREEN, f"pluck bottom, dig {g.dig:.2f}"), (sy, STRING, f"string top {sy:.2f}"),
+                         (g.lift, PICK, f"lifted, clear {g.clear:.2f}")),
                         key=lambda v: v[0])
         ly = 1e9
         for h, col, txt in levels:  # labels stacked upward so they never overlap
             c.create_line(205, Y(h), 405, Y(h), fill=col, dash=(2, 3))
             ly = min(Y(h), ly - 11)
             c.create_text(203, ly, anchor="e", font=f, fill=col, text=txt)
-        sy = (g.floor + g.lift) / 2  # where the strings have to sit for plucks to catch them
-        for i in (-1, 0, 1):
-            c.create_oval(Xz(i * sp) - 4, Y(sy) - 4, Xz(i * sp) + 4, Y(sy) + 4, fill=STRING, outline="")
-        c.create_text(Xz(0), Y(0) + 14, font=f, fill=STRING, text="strings must sit between Floor and Lift")
+        for i in (-1, 0, 1):  # drawn with their tops on the line
+            c.create_oval(Xz(i * sp) - 4, Y(sy), Xz(i * sp) + 4, Y(sy) + 8, fill=STRING, outline="")
+        n = len(g.measured)
+        c.create_text(Xz(0), Y(0) + 14, font=f, fill=STRING,
+                      text=f"{n} of 6 string heights measured" if n < 6 else "all string heights measured")
 
         g.side = 1
         segs = g.segments(0.0, 1)
@@ -898,7 +1101,7 @@ class App:
         v, T = g.string_speed()
         flip = g._duration(lambda e: (0.0, g.up * (1 - 2 * e)))
         c.create_text(160, 6, anchor="nw", font=f, fill=MUTED,
-                      text=f"pluck {T * 1000:.0f} ms, crosses the string at {v:.0f} mm/s\n"
+                      text=f"pluck {T * 1000:.0f} ms, crossing at {v:.0f} mm/s\n"
                            f"lean flip {flip * 1000:.0f} ms. At speed {speed:.2f}")
 
     def run_demo(self, name):
@@ -907,6 +1110,58 @@ class App:
         self.angles_changed()
         demos = Demos(self.link, self.cfg, self.cal, self.cancel, scale=self.speed_var.get(), log=self.log_line)
         self.run_bg(name, lambda: demos.run(name))
+
+    def refresh_songs(self):
+        self.song_box["values"] = [p.name for p in guitar.song_files()]
+
+    def song_selected(self):
+        p = guitar.SONGS / self.song_var.get()
+        if p.is_file():
+            try:
+                bpm = guitar.song_bpm(p)
+            except Exception as e:  # a broken file or no mido
+                return self.log_line(f"cannot read {p.name}. {e}")
+            if bpm:
+                self.bpm_var.set(bpm)
+
+    def tuning_changed(self):
+        text = " ".join(self.tuning_var.get().split())
+        try:
+            guitar.parse_tuning(text)
+        except ValueError as e:
+            return self.log_line(f"tuning not changed. {e}")
+        if text != (merged(self.cfg, self.cal, "tuning") or guitar.STANDARD):
+            self.cal["tuning"] = text
+            self.mark_dirty()
+            self.log_line(f"tuning {text}")
+
+    def play_song(self):
+        if not self.need_hold():
+            return
+        p = guitar.SONGS / self.song_var.get()
+        if not p.is_file():
+            return messagebox.showinfo("Diffy pick", "Pick a song. Tabs and MIDI files go in the songs folder.")
+        try:
+            bpm = float(self.bpm_var.get())
+        except (tk.TclError, ValueError):
+            return
+        self.tuning_changed()
+        try:
+            events, fit = guitar.load_song(p, max(bpm, 1.0), self.tuning_var.get(), self.chords_var.get())
+        except Exception as e:  # a broken file or no mido
+            return messagebox.showinfo("Diffy pick", f"Cannot read {p.name}. {e}")
+        if not events:
+            return messagebox.showinfo("Diffy pick", "That song has nothing to play.")
+        if not (self.link.homed and self.link.zeroed):
+            return messagebox.showinfo("Diffy pick", "Home the carriage and zero the pick first.")
+        self.angles_changed()
+        g = self.guitar()
+        self.log_line(f"{p.name} at {bpm:g} BPM. {fit}")
+
+        def work():
+            guitar.play_song(g, events, log=self.log_line)
+            g.straighten()
+        self.run_bg(f"song {p.stem}", work)
 
     def refresh_midi(self):
         try:
@@ -1105,6 +1360,13 @@ class App:
             item = c.create_text(bxp, 12, anchor="nw", text=text, fill=col, font=("TkDefaultFont", 9, "bold"))
             bxp = c.bbox(item)[2] + 16
         r = f"x {lk.pose[0]:7.2f} mm   pick {lk.pose[1]:6.2f} deg"
+        if lk.zeroed:
+            try:
+                R = float(self.radius_var.get())
+                a = math.radians(lk.pose[1])
+                r += f"   tip {lk.pose[0] + R * math.sin(a):7.2f} mm, {R * (1 - math.cos(a)):5.2f} up"
+            except (tk.TclError, ValueError):
+                pass
         if meas:
             r += f"      encoders  x {meas[0]:7.2f}   pick {meas[1]:6.2f}"
         self.read_var.set(r)

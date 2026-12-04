@@ -40,6 +40,12 @@ python gui.py
 
 Setup tab, in order. Test UART, Hold, Set pick zero here, Home on switch, set the far end. Teach strings on the Play tab, then Save calibration.
 
+Instead of zeroing the pick by eye, park the carriage where the pick swings clear of the strings and the frame and press Find hard stops. It swings the pick slowly into both stops, zeros it halfway and teaches the encoders. After that every Hold reads the pick angle from the drivers' single turn encoders, even after a power cycle, and every homing checks the belts for a skipped tooth. Teach encoders does the same after a zero by eye. Both need a passing UART test.
+
+## Songs
+
+Tabs in `host/songs` play from the Play tab. Each `Bar` line lists plucks like `4(D)` and strums like `Strum 4-3-2 (2 beats)`, and a header like `[Chorus - x2]` repeats its bars. See `outer_wilds.txt`.
+
 ## MIDI
 
 Create a port in [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html), send an Ableton MIDI track to it, then pick it on the Play tab and tick Listen. Note mapping is in `host/config.yaml`. Use a negative Track Delay in Ableton to cover travel time.

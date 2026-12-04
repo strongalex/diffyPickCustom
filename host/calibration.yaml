@@ -2,21 +2,42 @@
 port: COM4
 gestures:
   pluck_shape: u
-  pluck_width: 0.6
-  tip_radius: 51.6
-  pluck_lean: hop
-  pluck_floor: 0.0
-  lift_mm: 2.5
-  strum_mm: 0.6
+  pluck_width: 0.8
+  tip_radius: 54.6
+  pluck_lean: fixed
+  clear_mm: 1.4
+  dig_mm: 1.6
+  strum_dig_mm: 0.7
 uart:
   baud_a: 19200
   addr_a: e0
   baud_b: 19200
   addr_b: e1
 strings:
-  1: 30.06
-  2: 41.32
-  3: 51.26
-  4: 61.08
-  5: 69.98
-  6: 79.89
+  1: 28.69
+  2: 37.69
+  3: 50.02
+  4: 59.31
+  5: 69.31
+  6: 78.69
+string_heights:
+  6: 3.94
+  5: 5.07
+  3: 5.9
+  4: 5.07
+  2: 3.94
+  1: 3.94
+enc_ref:
+  counts:
+  - 53523
+  - 62955
+  dir:
+  - -1
+  - -1
+  cpr: 65536
+  phi: 0.0
+  signs:
+  - 1
+  - -1
+  - -1
+  x: 84.69

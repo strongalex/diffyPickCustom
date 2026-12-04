@@ -2,6 +2,8 @@
 
 import math
 import queue
+import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -13,6 +15,14 @@ from link import Link, RobotError
 HERE = Path(__file__).resolve().parent
 CONFIG = HERE / "config.yaml"
 CALIBRATION = HERE / "calibration.yaml"
+SONGS = HERE / "songs"
+
+if sys.platform == "win32":  # Windows sleeps in 15.6 ms steps unless asked for 1 ms
+    try:
+        import ctypes
+        ctypes.windll.winmm.timeBeginPeriod(1)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- settings
@@ -54,12 +64,14 @@ def apply(link, cfg, cal):
 
 # ---------------------------------------------------------------- gestures
 MM_PER_DEG = 90 / 360  # belt per degree of pick
-MARGIN = 0.9           # share of each limit that planned motion uses
+MARGIN = 0.9           # share of each speed limit that planned motion uses
+A_MARGIN = 0.8         # share of each acceleration limit, lower so the firmware can keep up on curves
 PHI_MAX = 40.0  # most tilt any gesture asks for, inside the firmware's 42
 
 
 def gestures(cfg, cal):
-    """Gesture settings with calibration on top. Older calibrations stored Clear and Strum as angles."""
+    """Gesture settings with calibration on top. Older calibrations stored heights as angles, then as
+    heights above the lowest tip point. Both become clearance and dig relative to the string tops."""
     base, over = dict(cfg.get("gestures") or {}), dict(cal.get("gestures") or {})
     R = float(over.get("tip_radius", base.get("tip_radius", 51.6)))
     for mm, deg in (("lift_mm", "clear_angle"), ("strum_mm", "strum_angle")):
@@ -67,6 +79,14 @@ def gestures(cfg, cal):
             over[mm] = round(R * (1 - math.cos(math.radians(float(over[deg])))), 2)
         over.pop(deg, None)
         base.pop(deg, None)
+    h0 = float(over.get("string_height", base.get("string_height", 1.3)))
+    for old, new, rel in (("lift_mm", "clear_mm", lambda v: max(v - h0, 0.2)),
+                          ("pluck_floor", "dig_mm", lambda v: max(h0 - v, 0.0)),
+                          ("strum_mm", "strum_dig_mm", lambda v: max(h0 - v, 0.0))):
+        if old in over and new not in over:
+            over[new] = round(rel(float(over[old])), 2)
+        over.pop(old, None)
+        base.pop(old, None)
     if over.get("pluck_shape") in ("smooth", "v"):
         over["pluck_shape"] = "u"
     for old in ("pluck_depth", "pluck_dip"):
@@ -88,10 +108,18 @@ class Guitar:
         self.link, self.log, self.cancel = link, log, cancel
         self.R = float(g.get("tip_radius", 51.6))
         hmax = self.R * (1 - math.cos(math.radians(PHI_MAX)))
-        self.lift = min(max(float(g.get("lift_mm", 2.5)), 0.2), hmax)
-        self.floor = min(max(float(g.get("pluck_floor", 0)), 0.0), self.lift - 0.2)
-        self.strum_h = min(max(float(g.get("strum_mm", 0.3)), 0.0), self.lift - 0.1)
+        self.clear = max(float(g.get("clear_mm", 1.2)), 0.2)
+        self.dig = max(float(g.get("dig_mm", 1.3)), 0.0)
+        self.strum_dig = max(float(g.get("strum_dig_mm", 1.0)), 0.0)
+        h0 = float(g.get("string_height", 1.3))
+        hs = {int(k): float(v) for k, v in (cal.get("string_heights") or {}).items()}
+        self.measured = set(hs)
+        self.heights = {n: hs.get(n, h0) for n in range(1, 7)}  # string tops, mm above the lowest tip point
+        self.lift = min(max(self.heights.values()) + self.clear, hmax)
         self.up = self.deg(self.lift)  # lifted tilt
+        self.string_h = sorted(self.heights.values())[2]  # a middle string, for the diagram
+        self.floor = self.floor_at(self.string_h)
+        self.strum_h = self.strum_at(self.string_h)
         self.margin = float(g["string_margin"])
         self.end_zone = float(g["end_zone"])
         self.shape = str(g.get("pluck_shape", "u")).lower()
@@ -106,7 +134,8 @@ class Guitar:
             for n in range(1, 7):
                 self.strings.setdefault(n, mid + (n - 3.5) * float(g["string_spacing"]))
         self.side = 1     # which way the pick leans while lifted
-        self.tip = None   # tip x where the last gesture ended, lifted
+        self.tip = None   # tip x where the last gesture ended
+        self.tip_h = None  # tip height there after a low pluck, None when lifted
         self.warned = set()
 
     # ------------------------------------------------------------ geometry
@@ -116,6 +145,13 @@ class Guitar:
 
     def height(self, phi):
         return self.R * (1 - math.cos(math.radians(phi)))
+
+    def floor_at(self, h):
+        """Bottom of a pluck on a string whose top is h."""
+        return min(max(h - self.dig, 0.0), self.lift - 0.2)
+
+    def strum_at(self, h):
+        return min(max(h - self.strum_dig, 0.0), self.lift - 0.1)
 
     def tip_x(self, x, phi):
         return x + self.R * math.sin(math.radians(phi))
@@ -144,6 +180,10 @@ class Guitar:
             return max(0, lim_lo - (lo - off)) + max(0, (hi - off) - lim_hi)
         return min((1, -1), key=lambda sd: (overflow(sd), sd != self.side))
 
+    def _fits(self, tip, phi):
+        """Whether the carriage can put the tip at tip with the pick at phi."""
+        return 5.0 <= self.carriage_x(tip, phi) <= self.link.travel - 5.0
+
     def _cx(self, tip, phi):
         """Carriage x for a tip position, with a warning when the firmware would clamp it."""
         x = self.carriage_x(tip, phi)
@@ -163,39 +203,94 @@ class Guitar:
         if self.cancel is not None and self.cancel.is_set():
             raise RobotError("stopped")
 
-    def _duration(self, at):
-        """Shortest time for at(e) that stays inside the speed and acceleration limits, the speed slider,
-        and what the drivers can follow (vbelt, mm/s of belt)."""
-        k = max(float(getattr(self.link, "speed", 1.0)), 0.05)
-        lim, n, m = self.lim, 80, MARGIN
-        pts = []
+    def _profile(self, at, n=160):
+        """Fastest way along at(e) that keeps the carriage, the pick and both belts inside their limits.
+        A forward pass speeds up as hard as allowed, a backward pass makes sure it can still stop in time.
+        Returns the time at each of n+1 evenly spaced e, and the speed along the path (de/dt) there."""
+        k = max(float(getattr(self.link, "speed", 1.0)), 0.05)  # the slider, as the firmware applies it
+        lim = self.lim
+        vl = (MARGIN * k * lim["vx"], MARGIN * k * lim["vphi"]) + (MARGIN * k * float(lim.get("vbelt", 250)),) * 2
+        al = (A_MARGIN * k * k * lim["ax"], A_MARGIN * k * k * lim["aphi"])
+        q = []
         for i in range(n + 1):
-            tip, phi = at((1 - math.cos(math.pi * i / n)) / 2)
-            pts.append((self.carriage_x(tip, phi), phi))
-        v = [((b[0] - a[0]) * n, (b[1] - a[1]) * n) for a, b in zip(pts, pts[1:])]
-        acc = [((b[0] - a[0]) * n, (b[1] - a[1]) * n) for a, b in zip(v, v[1:])]
-        vb = max(max(abs(x - MM_PER_DEG * p), abs(x + MM_PER_DEG * p)) for x, p in v)
-        return max(max(abs(x) for x, _ in v) / (m * k * lim["vx"]),
-                   max(abs(p) for _, p in v) / (m * k * lim["vphi"]),
-                   vb / (m * k * float(lim.get("vbelt", 250))),
-                   math.sqrt(max(abs(x) for x, _ in acc) / (m * k * k * lim["ax"])),
-                   math.sqrt(max(abs(p) for _, p in acc) / (m * k * k * lim["aphi"])), 0.02)
+            tip, phi = at(i / n)
+            x = self.carriage_x(tip, phi)
+            q.append((x, phi, x - MM_PER_DEG * phi, x + MM_PER_DEG * phi))  # carriage, pick, belt A, belt B
+        h = 1.0 / n
+        d1 = [[(q[min(i + 1, n)][j] - q[max(i - 1, 0)][j]) / ((min(i + 1, n) - max(i - 1, 0)) * h) for j in range(4)]
+              for i in range(n + 1)]
+        d2 = [[(q[i + 1][j] - 2 * q[i][j] + q[i - 1][j]) / (h * h) if 0 < i < n else 0.0 for j in range(2)]
+              for i in range(n + 1)]
+        top = []  # most (de/dt)^2 allowed at each sample
+        for i in range(n + 1):
+            c = [(vl[j] / abs(d1[i][j])) ** 2 for j in range(4) if abs(d1[i][j]) > 1e-9]
+            # on a curve each axis needs some acceleration just to keep to the path, so speed is capped there too
+            moving = [j for j in range(2) if abs(d1[i][j]) > 1e-9]
+            c += [al[j] / abs(d2[i][j]) for j in range(2) if j not in moving and abs(d2[i][j]) > 1e-9]
+            if len(moving) == 2:
+                gap = abs(d2[i][0] / d1[i][0] - d2[i][1] / d1[i][1])
+                if gap > 1e-9:
+                    c.append((al[0] / abs(d1[i][0]) + al[1] / abs(d1[i][1])) / gap)
+            top.append(min(c, default=1e12))
+
+        def accel(i, u, hi):
+            """Most (hi) or least path acceleration the axis acceleration limits allow at speed^2 u."""
+            lo_b, hi_b = -1e12, 1e12
+            for j in range(2):
+                a, b = d1[i][j], d2[i][j] * u
+                if abs(a) > 1e-9:
+                    r1, r2 = (-al[j] - b) / a, (al[j] - b) / a
+                    lo_b, hi_b = max(lo_b, min(r1, r2)), min(hi_b, max(r1, r2))
+            if lo_b > hi_b:
+                return 0.0
+            return hi_b if hi else lo_b
+
+        u = [0.0] * (n + 1)
+        for i in range(n):
+            u[i + 1] = min(top[i + 1], max(0.0, u[i] + 2 * h * accel(i, u[i], True)))
+        u[n] = 0.0
+        for i in range(n, 0, -1):
+            u[i - 1] = min(u[i - 1], max(0.0, u[i] - 2 * h * accel(i, u[i], False)))
+        t = [0.0]
+        for i in range(n):
+            t.append(t[-1] + h / max((math.sqrt(u[i]) + math.sqrt(u[i + 1])) / 2, 1e-6))
+        return t, [math.sqrt(v) for v in u], [r[:2] for r in d1]
+
+    def _duration(self, at):
+        return max(self._profile(at)[0][-1], 0.02)
 
     def _stream(self, at, target=0.0, slow=1.0):
-        """Follow at(e) for e from 0 to 1, easing in and out, as live targets."""
-        T = max(target, self._duration(at)) * slow
+        """Follow at(e) for e from 0 to 1 on its fastest profile, stretched to target and slowed by slow,
+        sent as live targets every 5 ms."""
+        t, v, d1 = self._profile(at)
+        T0 = max(t[-1], 0.02)
+        scale = max(target, T0) / T0 * slow
+        k = max(float(getattr(self.link, "speed", 1.0)), 0.05)
+        acc = (k * k * self.lim["ax"], k * k * self.lim["aphi"])
         for e in (0.5, 1.0):
             self._cx(*at(e))
-        t0 = time.time()
+        n = len(t) - 1
+        t0, i = time.time(), 0
         while True:
             self._check()
-            u = min((time.time() - t0) / T, 1.0)
-            tip, phi = at((1 - math.cos(math.pi * u)) / 2)
-            self.link.target(self.carriage_x(tip, phi), phi)
-            if u >= 1:
+            now = (time.time() - t0) / scale
+            while i < n and t[i + 1] <= now:
+                i += 1
+            if i >= n:
+                tip, phi = at(1.0)
+                self.link.target(self.carriage_x(tip, phi), phi)
                 break
+            f = min(max((now - t[i]) / max(t[i + 1] - t[i], 1e-9), 0.0), 1.0)
+            tip, phi = at((i + f) / n)
+            ed = (v[i] + f * (v[i + 1] - v[i])) / scale
+            # the firmware brakes as if each target were standing still, so it trails a moving one by v^2/2a
+            lead = []
+            for j in range(2):
+                w = (d1[i][j] + f * (d1[i + 1][j] - d1[i][j])) * ed
+                lead.append(w * abs(w) / (2 * acc[j]))
+            self.link.target(self.carriage_x(tip, phi) + lead[0], phi + lead[1])
             time.sleep(0.005)
-        return T
+        return T0 * scale
 
     def _k(self, speed=1.0):
         """Move speed scale that keeps a carriage move under vbelt. Faster and the drivers fall behind,
@@ -217,12 +312,20 @@ class Guitar:
             self._move_lifted(tip)
             self.tip = tip
             return
+        if self.tip_h is not None:
+            self._raise()
         start, phi = self.tip, self.side * self.up
         if abs(tip - start) > 0.01:
             self._check()
             self.link.wait_idle()
             self._stream(lambda e: (start + (tip - start) * e, phi))
         self.tip = tip
+
+    def _raise(self):
+        """Lift the tip straight up where a low pluck left it, in its gap."""
+        tip, lo, up = self.tip, self.side * self.deg(self.tip_h), self.side * self.up
+        self._stream(lambda e: (tip, lo + (up - lo) * e))
+        self.tip_h = None
 
     def lift_here(self):
         """Raise the tip to lift height where it is now, keeping the side it already leans."""
@@ -237,9 +340,25 @@ class Guitar:
                     if 5.0 <= self.carriage_x(here, sd * self.up) <= self.link.travel - 5.0]
             self.side = fits[0] if fits else self.side
         up = self.side * self.up
+        if abs(phi - up) > 0.2 and not self._fits(here, up):
+            # too near the end of travel to lift all the way on this side. Lift as far as the carriage allows,
+            # then finish lifting while the tip moves away from the end, if that first lift clears the strings
+            lim = 5.0 if self.side > 0 else self.link.travel - 5.0
+            room = (here - lim) * self.side / self.R
+            part = self.side * math.degrees(math.asin(min(max(room, 0.0), 1.0)))
+            away = lim + self.side * self.R * math.sin(math.radians(self.up))
+            lo, hi = sorted((here, away))
+            near = [self.heights[k] for k, xk in self.strings.items() if lo - 1.0 <= xk <= hi + 1.0]
+            if self.height(part) >= max(near, default=0.0) + 0.3:
+                if abs(part) > abs(phi):
+                    self._stream(lambda e: (here, phi + (part - phi) * e))
+                    phi = part
+                self._stream(lambda e, p=phi: (here + (away - here) * e, p + (up - p) * e))
+                self.tip, self.tip_h = away, None
+                return
         if abs(phi - up) > 0.2:
             self._stream(lambda e: (here, phi + (up - phi) * e))
-        self.tip = here
+        self.tip, self.tip_h = here, None
 
     def flip(self, at_x, want):
         """Change the lean side with the tip held at at_x, which must be clear of the strings."""
@@ -258,26 +377,40 @@ class Guitar:
         self._travel(park)
         if self.lean_mode in ("lead", "trail"):
             want = -1 if self.lean_mode == "lead" else 1  # the first pluck heads left
-        else:
-            self.side = -1  # hop and fixed keep one side all the way. Left leaning unless the carriage can't
+        else:  # hop and fixed keep one side all the way. Left leaning unless the carriage can't
+            now, self.side = self.side, -1
             want = self.lean()
+            self.side = now
         self.flip(park, want)
         if pause:
             time.sleep(self.ready_wait)
         self.tip = park
 
     def hover(self, string):
-        """Tip over a string at lift height."""
+        """Tip resting right on top of a string, at the height Set recorded, to check where it is."""
         if self.tip is None:
             self.lift_here()
-        self._travel(self.strings[string])
+        xs = self.strings[string]
+        if not self._fits(xs, self.side * self.up) and self._fits(xs, -self.side * self.up):
+            self.flip(self._flip_spot(xs), -self.side)  # this lean cannot reach it, so change over in a gap first
+        self._travel(xs)
+        up, on = self.side * self.up, self.side * self.deg(self.heights[string])
+        self._stream(lambda e: (xs, up + (on - up) * e))
+        self.tip_h = self.heights[string]
+
+    def _flip_spot(self, near):
+        """A spot clear of the strings where the pick can lean either way, nearest near."""
+        xs = sorted(self.strings.values())
+        spots = [(a + b) / 2 for a, b in zip(xs, xs[1:])] + [xs[0] - self.margin, xs[-1] + self.margin]
+        ok = [p for p in spots if self._fits(p, self.up) and self._fits(p, -self.up)] or spots
+        return min(ok, key=lambda p: abs(p - near))
 
     def straighten(self):
         """Park past the highest string and bring the pick straight down there."""
         self.ready(pause=False)
         tip, up = self.tip, self.side * self.up
         self._stream(lambda e: (tip, up * (1 - e)))
-        self.tip = None  # no longer lifted
+        self.tip = self.tip_h = None  # no longer lifted
 
     # ------------------------------------------------------------ gestures
     def _set_lean(self, xs, d):
@@ -298,11 +431,15 @@ class Guitar:
                 gap = xs - d * self.margin
         self.flip(gap, want)
 
-    def segments(self, xs, d):
+    def segments(self, xs, d, floor=None, shape=None):
         """The pluck as (tip, tilt) curves. u is one curve. square stops at its corners, beside the string."""
+        shape = shape or self.shape
         a = self.width * self.spacing() / 2
-        pu, pf, s = self.up, self.deg(self.floor), self.side
-        if self.shape == "square":
+        pu, pf, s = self.up, self.deg(self.floor if floor is None else floor), self.side
+        if shape == "low":  # from the gap before the string, along under it
+            sp = self.spacing()
+            return [lambda e: (xs - d * (sp - a) + d * sp * e, s * pf)]
+        if shape == "square":
             legs = [((xs - d * a, pu), (xs - d * a, pf)), ((xs - d * a, pf), (xs + d * a, pf)),
                     ((xs + d * a, pf), (xs + d * a, pu))]
         else:
@@ -312,54 +449,349 @@ class Guitar:
     def string_speed(self):
         """How fast the tip crosses the string at full velocity, mm/s, and the whole pluck time, s."""
         best, total = 0.0, 0.0
-        for seg in self.segments(0.0, 1):
-            T = max(self.pluck_time / len(self.segments(0.0, 1)), self._duration(seg))
-            total += T
-            n = 400
-            tips = [seg((1 - math.cos(math.pi * i / n)) / 2)[0] for i in range(n + 1)]
-            for a, b in zip(tips, tips[1:]):
-                if a <= 0.0 <= b and b > a:
-                    best = max(best, (b - a) * n / T)
+        segs = self.segments(0.0, 1)
+        for seg in segs:
+            t, v, _ = self._profile(seg)
+            T0 = max(t[-1], 0.02)
+            scale = max(self.pluck_time / len(segs), T0) / T0
+            total += T0 * scale
+            n = len(t) - 1
+            tips = [seg(i / n)[0] for i in range(n + 1)]
+            for i in range(n):
+                if tips[i] <= 0.0 <= tips[i + 1] and tips[i + 1] > tips[i]:
+                    best = max(best, (tips[i + 1] - tips[i]) * n * v[i] / scale)
         return best, total
+
+    def _between(self, xs, string):
+        """Strings the tip would pass on its way to xs, other than the one it is going to play."""
+        return [k for k, xk in self.strings.items() if k != string and (xk - self.tip) * (xs - xk) > 0]
+
+    def _low_path(self, string, d, w=3.0):
+        """From where the tip is to just past the string in direction d. The tip passes over every string
+        on the way, clear of its top, and under this one. In the gaps it stays as low as it can, so the
+        next string the same way is a plain slide. Returns the path, where it ends, the height there,
+        and the share of the path where the tip reaches the string."""
+        a = self.width * self.spacing() / 2
+        x0 = self.tip
+        h0 = self.lift if self.tip_h is None else self.tip_h
+        xs = self.strings[string]
+        x1 = xs + d * a
+        fl = self.floor_at(self.heights[string])
+        pts = [(x0, h0)]
+        for k, xk in sorted(self.strings.items(), key=lambda kv: kv[1] * d):
+            if k != string and (xk - x0) * d > 0 and (xs - xk) * d > 0:
+                over = min(self.heights[k] + self.clear, self.lift)
+                pts += [(xk - d * w, over), (xk + d * w, over)]
+        pts += [(xs - d * w, fl), (x1, fl)]
+        pts = [p for i, p in enumerate(pts) if i == 0 or (p[0] - pts[i - 1][0]) * d > 1e-6]
+
+        def height(x):
+            for (xa, ha), (xb, hb) in zip(pts, pts[1:]):
+                if (x - xb) * d <= 0:
+                    u = min(max((x - xa) / (xb - xa), 0.0), 1.0)
+                    return ha + (hb - ha) * u * u * (3 - 2 * u)
+            return pts[-1][1]
+
+        side = self.side
+        at = lambda e: (x0 + (x1 - x0) * e, side * self.deg(height(x0 + (x1 - x0) * e)))  # noqa: E731
+        return at, x1, fl, (xs - x0) / (x1 - x0)
 
     def pluck(self, string, speed=1.0, wait=True):
         """Travel lifted to the near side of the string, pass under it, and lift on the far side."""
         if self.tip is None:
             self.ready()
         xs = self.strings[string]
-        if self.lean_mode == "hop":
+        if self.lean_mode == "hop" and self.shape != "low":
             d = self.side  # always sweep the way the tip leans, crossing over the string lifted if needed
-        else:
+        else:  # the low path passes over strings by itself, so it always heads straight for the string
             d = 1 if xs >= self.tip else -1
             self._set_lean(xs, d)
+        slow = 1 / min(max(speed, 0.1), 1.0)
+        if self.shape == "low" and not self._between(xs, string):
+            at, x1, fl, _ = self._low_path(string, d)
+            self.link.note(ev="pluck", string=string, x=xs, shape="low", speed=round(speed, 3), side=self.side,
+                           tip=self.tip, top=self.heights[string], floor=round(fl, 3), width=self.width)
+            T = self._stream(at, self.pluck_time, slow)
+            self.link.note(ev="pluck_time", string=string, s=round(T, 3))
+            self.tip, self.tip_h = x1, fl
+            return
         a = self.width * self.spacing() / 2
+        floor = self.floor_at(self.heights[string])
         self.link.note(ev="pluck", string=string, x=xs, shape=self.shape, speed=round(speed, 3), side=self.side,
-                       tip=self.tip, lift=self.lift, floor=self.floor, width=self.width, radius=self.R)
+                       tip=self.tip, lift=round(self.lift, 3), top=self.heights[string], floor=round(floor, 3),
+                       width=self.width, radius=self.R)
         self._travel(xs - d * a)
-        segs = self.segments(xs, d)
-        target, slow = self.pluck_time / len(segs), 1 / min(max(speed, 0.1), 1.0)
+        segs = self.segments(xs, d, floor, "u" if self.shape == "low" else None)  # low lifts over strings like u
+        target = self.pluck_time / len(segs)
         T = sum(self._stream(seg, target, slow) for seg in segs)
         self.link.note(ev="pluck_time", string=string, s=round(T, 3))
         self.tip = xs + d * a
 
-    def strum(self, down=True, speed=1.0, wait=True):
-        """Lower outside the strings, drag across all six with the tip trailing, lift outside the other side.
-        A down strum goes from string 6 to string 1."""
-        self.link.note(ev="strum", down=down, speed=round(speed, 3), height=self.strum_h)
+    def beyond(self, n, d):
+        """Halfway from string n to its neighbour in direction d (+1 is higher x), or past it if none."""
+        xs = self.strings[n]
+        nxt = [x for x in self.strings.values() if (x - xs) * d > 0.5]
+        return (xs + min(nxt, key=lambda x: abs(x - xs))) / 2 if nxt else xs + d * self.margin
+
+    def strum(self, down=True, speed=1.0, wait=True, first=None, last=None):
+        """Lower just outside the first string, drag to the last with the tip trailing, and lift just past it.
+        A down strum goes from string 6 toward string 1. Without first and last it covers all six."""
+        if first is None:
+            first, last = (6, 1) if down else (1, 6)
+        self.link.note(ev="strum", down=first > last, first=first, last=last, speed=round(speed, 3),
+                       dig=self.strum_dig)
         if self.tip is None:
             self.lift_here()
-        s6, s1 = self.strings[6], self.strings[1]
-        out = math.copysign(self.margin, s6 - s1)
-        start, end = (s6 + out, s1 - out) if down else (s1 - out, s6 + out)
-        tilt = -math.copysign(self.deg(self.strum_h), end - start)  # tip trails the motion
+        xa, xb = self.strings[first], self.strings[last]
+        d = 1 if xb > xa else -1
+        start, end = self.beyond(first, -d), self.beyond(last, d)
+        pts = sorted((self.strings[n], self.strum_at(self.heights[n])) for n in range(1, 7))
+
+        def size(x):
+            """Strum tilt, following the string tops, flat past the outer strings."""
+            if x <= pts[0][0]:
+                return self.deg(pts[0][1])
+            for (xa, ha), (xb, hb) in zip(pts, pts[1:]):
+                if x <= xb:
+                    return self.deg(ha + (hb - ha) * (x - xa) / max(xb - xa, 1e-9))
+            return self.deg(pts[-1][1])
+
+        sign = -math.copysign(1.0, end - start)  # tip trails the motion, unless the carriage can't reach that way
+        if not all(self._fits(x, sign * size(x)) for x in (start, end)):
+            sign = -sign
+
+        def tilt(x):
+            return sign * size(x)
+
         self._travel(start)
-        self.side = self.lean()
+        fits = [sd for sd in (self.side, -self.side) if all(self._fits(x, sd * self.up) for x in (start, end))]
+        self.side = fits[0] if fits else self.lean()
         up = self.side * self.up
         self.flip(start, self.side)
-        self._stream(lambda e: (start, up + (tilt - up) * e))
-        self.link.move(self._cx(end, tilt), tilt, speed=self._k(speed))
-        self._stream(lambda e: (end, tilt + (up - tilt) * e))
+        t0, t1 = tilt(start), tilt(end)
+        self._stream(lambda e: (start, up + (t0 - up) * e))
+        drag = lambda e: (start + (end - start) * e, tilt(start + (end - start) * e))  # noqa: E731
+        self._stream(drag, slow=1 / min(max(speed, 0.1), 1.0))
+        self._stream(lambda e: (end, t1 + (up - t1) * e))
         self.tip = end
+
+    def lead(self, kind, a, b=None):
+        """Roughly how long after a gesture starts its first string sounds, s. Travel, then half the pluck,
+        or the lowering and the start of the drag for a strum. Lean flips are not counted."""
+        if self.tip is None:
+            return 0.0
+        if kind == "pluck" and self.shape == "low" and not self._between(self.strings[a], a):
+            xs = self.strings[a]
+            d = 1 if xs >= self.tip else -1
+            if d != self.side and self.lean_mode in ("lead", "trail"):
+                return 0.15  # a lean flip comes first, which this does not count
+            at, _, _, ec = self._low_path(a, d)
+            t, _, _ = self._profile(at)
+            n = len(t) - 1
+            i = min(int(ec * n), n - 1)
+            return t[i] + (t[i + 1] - t[i]) * (ec * n - i)
+        if kind == "pluck":
+            xs = self.strings[a]
+            low = self.shape == "low"
+            d = self.side if self.lean_mode == "hop" and not low else (1 if xs >= self.tip else -1)
+            start = xs - d * self.width * self.spacing() / 2
+            segs = self.segments(xs, d, self.floor_at(self.heights[a]), "u" if low else None)
+            t = sum(max(self._duration(seg), self.pluck_time / len(segs)) for seg in segs) / 2
+        else:
+            xa, xb = self.strings[a], self.strings[b]
+            start = self.beyond(a, -1 if xb > xa else 1)
+            t = 0.15
+        tip, phi = self.tip, self.side * self.up
+        if self.tip_h is not None:  # rises out of a low pluck first
+            lo = self.side * self.deg(self.tip_h)
+            t += self._duration(lambda e: (tip, lo + (phi - lo) * e))
+        if abs(start - tip) > 0.05:
+            t += self._duration(lambda e: (tip + (start - tip) * e, phi))
+        return t
+
+
+# ---------------------------------------------------------------- songs
+NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+STANDARD = "E2 A2 D3 G3 B3 E4"
+
+
+def song_files():
+    if not SONGS.exists():
+        return []
+    return sorted(p for p in SONGS.iterdir() if p.suffix.lower() in (".txt", ".mid", ".midi"))
+
+
+def note_name(n):
+    return f"{NOTE_NAMES[n % 12]}{n // 12 - 1}"
+
+
+def note_number(name):
+    """C4 is 60. Sharps with # and flats with b."""
+    m = re.fullmatch(r"([A-Ga-g])([#b]?)(-?\d)", name.strip())
+    if not m:
+        raise ValueError(f"{name} is not a note like E2 or C#4")
+    n = NOTE_NAMES.index(m.group(1).upper()) + (m.group(2) == "#") - (m.group(2) == "b")
+    return n + 12 * (int(m.group(3)) + 1)
+
+
+def parse_tuning(text):
+    """Six notes from the low string up, like E2 A2 D3 G3 B3 E4. Returns the notes of strings 1 to 6."""
+    notes = [note_number(t) for t in (text or STANDARD).split()]
+    if len(notes) != 6:
+        raise ValueError("a tuning needs six notes, low string first")
+    return notes[::-1]
+
+
+def string_for(note, tuning):
+    """The string to play a note on, and how well it fits. Exact pitch first, then the same note an
+    octave away, then the nearest note."""
+    for s, p in enumerate(tuning, 1):
+        if p == note:
+            return s, "exact"
+    same = [(abs(p - note), s) for s, p in enumerate(tuning, 1) if (p - note) % 12 == 0]
+    if same:
+        return min(same)[1], "octave"
+    return min((abs(p - note), s) for s, p in enumerate(tuning, 1))[1], "nearest"
+
+
+def parse_song(text):
+    """Reads a simple tab. Returns (bpm or None, events). Each event is (kind, first, last, beats, speed).
+
+    Bar lines look like "Bar 1: 4(D) - 3(G) - Strum 4-3-2 (2 beats)". A number alone plucks that string.
+    "Strum a-b" strums from string a to string b, and "Slow" in front slows it down. "(rest)" waits.
+    Beats default to 1.
+    A section header like "[Main Motif - x2]" repeats its bars. Anything else is ignored."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*BPM", text, re.I)
+    bpm = float(m.group(1)) if m else None
+    sections, reps = [], 1
+    for line in text.splitlines():
+        if line.strip().startswith("["):
+            r = re.search(r"x\s*(\d+)", line, re.I)
+            reps = int(r.group(1)) if r else 1
+            sections.append((reps, []))
+            continue
+        b = re.match(r"\s*Bar\s*\d+\s*:\s*(.*)", line, re.I)
+        if not b:
+            continue
+        if not sections:
+            sections.append((1, []))
+        bar = []
+        for tok in re.split(r"\s+-\s+", b.group(1).strip()):
+            low = tok.lower()
+            n = re.search(r"\((\d+(?:\.\d+)?)\s*beats?\)", low)
+            beats = float(n.group(1)) if n else (4.0 if "ring" in low else 1.0)
+            if "rest" in low and "strum" not in low:
+                bar.append(("rest", None, None, beats, 1.0))
+            elif "strum" in low:
+                nums = [int(v) for v in re.findall(r"(?<![\d.])([1-6])(?![\d.])", low.split("strum", 1)[1].split("(")[0])]
+                if nums:
+                    bar.append(("strum", nums[0], nums[-1], beats, 0.35 if "slow" in low else 1.0))
+            else:
+                p = re.match(r"\s*([1-6])\b", tok)
+                if p:
+                    bar.append(("pluck", int(p.group(1)), None, beats, 1.0))
+        sections[-1][1].append(bar)
+    events = [e for reps, bars in sections for _ in range(reps) for bar in bars for e in bar]
+    return bpm, events
+
+
+def midi_notes(path):
+    """Note starts as (seconds, [notes]), with notes within 30 ms of each other as one chord, and the
+    file's first tempo in BPM. Drums on channel 10 are left out."""
+    import mido
+    mf = mido.MidiFile(str(path))
+    bpm = next((mido.tempo2bpm(m.tempo) for tr in mf.tracks for m in tr if m.type == "set_tempo"), 120.0)
+    t, groups = 0.0, []
+    for msg in mf:
+        t += msg.time
+        if msg.type == "note_on" and msg.velocity > 0 and msg.channel != 9:
+            if groups and t - groups[-1][0] < 0.03:
+                groups[-1][1].append(msg.note)
+            else:
+                groups.append((t, [msg.note]))
+    return groups, bpm
+
+
+def song_bpm(path):
+    if path.suffix.lower() == ".txt":
+        return parse_song(path.read_text(encoding="utf-8"))[0]
+    return round(midi_notes(path)[1], 1)
+
+
+def load_song(path, bpm=None, tuning=STANDARD, chords="strum"):
+    """Timed events (seconds, kind, first, last, speed) and a line describing the fit.
+    Tabs give strings directly. MIDI notes go to the string tuned closest to them. A chord strums from
+    its lowest string to its highest. With chords="roll", a chord whose strings are not side by side
+    plucks just its own strings low to high one after another instead, so the strings between them stay
+    quiet. For a roll, first is the list of strings."""
+    if path.suffix.lower() == ".txt":
+        file_bpm, steps = parse_song(path.read_text(encoding="utf-8"))
+        beat, t, events = 60.0 / (bpm or file_bpm or 90.0), 0.0, []
+        for kind, a, b, beats, speed in steps:
+            if kind != "rest":
+                events.append((t, kind, a, b, speed))
+            t += beats * beat
+        return events, f"{len(events)} gestures"
+    groups, file_bpm = midi_notes(path)
+    scale = file_bpm / bpm if bpm else 1.0
+    tun = parse_tuning(tuning)
+    events, fit, rolls = [], {"exact": 0, "octave": 0, "nearest": 0}, 0
+    for t, notes in groups:
+        strs = set()
+        for n in notes:
+            s, how = string_for(n, tun)
+            fit[how] += 1
+            strs.add(s)
+        lo, hi = max(strs), min(strs)
+        if lo == hi:
+            events.append((t * scale, "pluck", lo, None, 1.0))
+        elif chords != "roll" or len(strs) == lo - hi + 1:
+            events.append((t * scale, "chord", lo, hi, 1.0))
+        else:
+            events.append((t * scale, "roll", sorted(strs, reverse=True), None, 1.0))
+            rolls += 1
+    total = sum(fit.values())
+    msg = f"{total} notes, {fit['exact']} on their own string, {fit['octave']} an octave off, {fit['nearest']} on a neighbour"
+    strums = sum(e[1] == "chord" for e in events)
+    if strums:
+        msg += f". {strums} chords strum"
+    if rolls:
+        msg += f". {rolls} chords roll"
+    return events, msg
+
+
+def play_song(g, events, log=print):
+    """Starts each gesture early enough that its first string sounds on time. A gesture that cannot
+    start in time starts as soon as it can."""
+    if not events:
+        return
+    g.ready()
+    def lead(kind, a, b):
+        return g.lead("pluck", a[0]) if kind == "roll" else g.lead("strum" if kind == "chord" else kind, a, b)
+
+    t0 = time.time() + 0.1 + lead(*events[0][1:4]) - events[0][0]
+    late = []
+    for t, kind, a, b, speed in events:
+        if kind == "chord" and g.tip is not None and abs(g.tip - g.strings[a]) > abs(g.tip - g.strings[b]):
+            a, b = b, a  # a chord from a MIDI file strums from whichever end is nearer
+        start = t0 + t - lead(kind, a, b)
+        while time.time() < start:
+            g._check()
+            time.sleep(min(0.01, max(start - time.time(), 0)))
+        lag = time.time() - start
+        if lag > 0.03:
+            late.append(lag)
+        if kind == "pluck":
+            g.pluck(a, speed)
+        elif kind == "roll":
+            for n in a:
+                g.pluck(n, speed)
+        else:
+            g.strum(first=a, last=b, speed=speed)
+    msg = "song done"
+    if late:
+        msg += f". {len(late)} of {len(events)} sounded late, worst {max(late) * 1000:.0f} ms"
+    log(msg)
 
 
 # ---------------------------------------------------------------- demos
@@ -527,7 +959,7 @@ class MidiIn:
         return None
 
     def _play(self):
-        side, tip = 1, None
+        side, tip, tip_h = 1, None, None
         while self.alive:
             note, vel = self.jobs.get()
             act = self.action(note)
@@ -538,7 +970,7 @@ class MidiIn:
                 self.log(f"note {note} dropped, robot behind")
                 continue
             guitar = Guitar(lk, self.cfg, self.cal, log=self.log)  # rebuilt each time so new settings apply
-            guitar.side, guitar.tip = side, tip
+            guitar.side, guitar.tip, guitar.tip_h = side, tip, tip_h
             guitar.ready_wait = 0  # no pause before the first note
             speed = 0.5 + 0.5 * vel / 127  # soft notes pluck up to twice as slow
             try:
@@ -548,4 +980,4 @@ class MidiIn:
                     guitar.strum(act[1], speed=speed)
             except RobotError as e:
                 self.log(f"MIDI note {note}: {e}")
-            side, tip = guitar.side, guitar.tip
+            side, tip, tip_h = guitar.side, guitar.tip, guitar.tip_h

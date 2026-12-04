@@ -9,7 +9,8 @@
 // reply line, OK or ERR. Moves also print DONE when they finish, in order.
 //   EN 1 | EN 0            hold, or free drive (clears homing and pick zero)
 //   HOME                   home the carriage on the switch. Prints HOMED or FAULT home
-//   ZERO                   call the current pick angle straight down
+//   ZERO [phi]             call the current pick angle phi, straight down by default
+//   UNZERO                 forget the pick zero, which lifts its soft limits
 //   MOVE x phi [speed]     queue a move
 //   TARGET x phi           live setpoint, no reply
 //   STOP | ESTOP           stop smoothly | drivers off
@@ -18,6 +19,7 @@
 //   STREAM ms              print POSE every ms, 0 stops
 //   STATUS
 //   UARTCFG baudA addrA baudB addrB | UARTTEST | UARTSCAN A|B | UARTOFF
+//   ENCABS                 each driver's single turn encoder angle. OK ENCABS a b, -1 if no answer
 //
 //   POSE x phi sw en homed zeroed stepsA stepsB encA encB      (enc is "-" without UART)
 
@@ -291,11 +293,20 @@ class Robot {
       if (!enabled_) return err("drivers off");
       if (busy()) return err("busy");
       mode_ = IDLE;
-      originPhi_ += p_.pos;
-      p_.pos = p_.goal = 0;
+      float phi = argc > 0 ? a0 : 0;
+      originPhi_ += p_.pos - phi;
+      p_.pos = p_.goal = phi;
       p_.vel = 0;
       zeroed_ = true;
       return ok();
+    }
+    if (is(cmd, "UNZERO")) { zeroed_ = false; return ok(); }
+    if (is(cmd, "ENCABS")) {
+      if (!uartOk_) return err("uart");
+      if (busy()) return err("busy");
+      long a = encAbs(0), b = encAbs(1);
+      Line l;
+      return ok(l.s("ENCABS ").i(a).c(' ').i(b).b);
     }
     if (is(cmd, "HOME")) {
       if (!enabled_) return err("drivers off");
@@ -598,6 +609,25 @@ class Robot {
     uartOk_ = false;
     Line l;
     ok(l.s("found=").i(found).b);
+  }
+
+  // Single turn encoder angle (0x30), which survives a power cycle. Older driver firmware replies
+  // addr, value, checksum. Newer puts a 4 byte turn count before the value. Two reads must agree.
+  long encAbs(uint8_t m) {
+    uint8_t raw[12], n;
+    long prev = -1;
+    for (uint8_t k = 0; k < 6; ++k) {
+      uint32_t t0 = hal_.millis();
+      while (hal_.millis() - t0 < 25) hal_.uartRead(m);  // let a background reply finish
+      long v = -1;
+      if (query(m, addr_[m], 0x30, 8, raw, n) == 0) v = (long)raw[5] << 8 | raw[6];
+      else if (query(m, addr_[m], 0x30, 4, raw, n) == 0) v = (long)raw[1] << 8 | raw[2];
+      if (v < 0) continue;
+      long d = (v - prev) & 0xFFFF;
+      if (prev >= 0 && (d < 64 || d > 0xFFFF - 64)) return v;
+      prev = v;
+    }
+    return -1;
   }
 
   // Background shaft angle reads (0x36, int32 counts, 65536 per turn), one driver every 10 ms
