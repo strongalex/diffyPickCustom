@@ -17,6 +17,7 @@ from tkinter.scrolledtext import ScrolledText
 import serial.tools.list_ports
 
 import guitar
+import frets
 import pickzero
 from guitar import Demos, Guitar, MidiIn, merged
 from link import Recorder, RobotError
@@ -207,6 +208,13 @@ class App:
         self.conn_btn.pack(side="left", padx=6)
         self.conn_var = tk.StringVar(value="Not connected")
         ttk.Label(top, textvariable=self.conn_var).pack(side="left", padx=6)
+        ttk.Label(top, text="Frets").pack(side="left", padx=(12, 0))
+        self.fport_var = tk.StringVar(value=self.cal.get("fret_port", ""))
+        self.fport_box = ttk.Combobox(top, textvariable=self.fport_var, width=8,
+                                      postcommand=lambda: self.fport_box.configure(
+                                          values=[p.device for p in serial.tools.list_ports.comports()]))
+        self.fport_box.pack(side="left", padx=4)
+        ttk.Button(top, text="Connect", command=self.fret_connect).pack(side="left")
         tk.Button(top, text="E-STOP", command=self.estop, bg=RED, fg="white", activebackground="#b91c1c", relief="flat",
                   font=("TkDefaultFont", 10, "bold"), padx=10).pack(side="right")
         ttk.Button(top, text="Stop", command=self.stop).pack(side="right", padx=6)
@@ -224,6 +232,8 @@ class App:
         self.canvas = tk.Canvas(left, width=720, height=360, bg=BG, highlightthickness=1,
                                 highlightbackground=LINE)
         self.canvas.pack(fill="both", expand=True)
+        self.fcanvas = tk.Canvas(left, width=720, height=200, bg=BG, highlightthickness=1, highlightbackground=LINE)
+        self.fcanvas.pack(fill="x", pady=(4, 0))
         self.read_var = tk.StringVar()
         ttk.Label(left, textvariable=self.read_var, font=("TkFixedFont", 10)).pack(anchor="w", pady=(4, 2))
         self.log = ScrolledText(left, height=10, font=("TkFixedFont", 9), state="disabled", bg=PANEL, fg=FG,
@@ -231,11 +241,12 @@ class App:
         self.log.vbar.config(bg=PANEL, troughcolor=BG, activebackground=PURPLE, relief="flat")
         self.log.pack(fill="x")
 
-        nb = ttk.Notebook(body, width=440)
+        nb = self.nb = ttk.Notebook(body, width=440)
         nb.pack(side="right", fill="y", padx=(8, 0))
         self._build_setup(nb)
         self._build_jog(nb)
         self._build_play(nb)
+        self._build_frets(nb)
 
         keys = {"<Left>": (-1, 0), "<Right>": (1, 0), "<Shift-Left>": (-10, 0), "<Shift-Right>": (10, 0)}
         for key, (dx, dphi) in keys.items():
@@ -270,6 +281,283 @@ class App:
         for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.root.bind_all(ev, wheel, add="+")
         return f
+
+    def _build_frets(self, nb):
+        f = self._scroll_tab(nb, "Frets")
+        self.fl, self.fmap = None, frets.FretMap(self.cal, self.cfg)
+        row = ttk.Frame(f)
+        row.pack(fill="x")
+        ttk.Button(row, text="Home all", command=lambda: self.fret_send("H")).pack(side="left")
+        ttk.Button(row, text="Home driver", command=self.fret_home_one).pack(side="left", padx=4)
+        self.fdrv_var = tk.StringVar(value="0")
+        ttk.Spinbox(row, from_=0, to=5, width=3, textvariable=self.fdrv_var).pack(side="left")
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=6)
+        ttk.Label(row, text="String").pack(side="left")
+        self.fstr_var = tk.StringVar(value="1")
+        ttk.Spinbox(row, from_=1, to=6, width=3, textvariable=self.fstr_var).pack(side="left", padx=4)
+        ttk.Label(row, text="Fret").pack(side="left")
+        self.ffret_var = tk.StringVar(value="0")
+        ttk.Spinbox(row, from_=0, to=24, width=3, textvariable=self.ffret_var).pack(side="left", padx=4)
+        ttk.Button(row, text="Go to", command=self.fret_goto).pack(side="left")
+        ttk.Button(row, text="Set here", command=self.fret_teach).pack(side="left", padx=4)
+        ttk.Button(row, text="Unset", command=self.fret_unset).pack(side="left")
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(0, 6))
+        ttk.Button(row, text="Scale", command=self.fret_scale).pack(side="left")
+        ttk.Button(row, text="Riff", command=self.fret_riff).pack(side="left", padx=4)
+        ttk.Label(row, text="BPM").pack(side="left", padx=(8, 2))
+        self.fbpm_var = tk.StringVar(value="80")
+        ttk.Spinbox(row, from_=30, to=240, width=4, textvariable=self.fbpm_var).pack(side="left")
+        self.fscale_status = tk.StringVar()
+        ttk.Label(row, textvariable=self.fscale_status, foreground=MUTED).pack(side="left", padx=8)
+        row = ttk.Frame(f)
+        row.pack(fill="x")
+        for mm in (-5, -1, -0.2, 0.2, 1, 5):
+            ttk.Button(row, text=f"{mm:+g}", width=5,
+                       command=lambda mm=mm: self.fret_jog(mm)).pack(side="left", padx=1)
+        ttk.Label(row, text="mm").pack(side="left", padx=4)
+        ttk.Button(f, text="Measure drop", command=self.fret_drop).pack(anchor="w", pady=6)
+        ttk.Label(f, foreground=MUTED, wraplength=400, text="Home, then for each string jog to every fret it "
+                  "can reach, just behind the fret wire until it rings clean, and Set here. Only taught frets "
+                  "are used. Measure drop: with the "
+                  "carriage on a high fret, rest the pick on the string at its top as for Set height, then press it. "
+                  "The picker then lowers that string's top as the carriage frets higher.").pack(anchor="w")
+        self.root.after(100, self.draw_frets)
+
+    def fret_connect(self):
+        port = self.fport_var.get()
+        old, self.fl = self.fl, None
+
+        def work():  # the Uno resets on connect, so keep the 2 s wait off the window
+            try:
+                if old:
+                    old.close()
+                fl = frets.FretLink(port)
+            except Exception as e:  # noqa: BLE001
+                self.root.after(0, lambda e=e: self.error(f"Fret Uno: {e}"))
+                return
+            def done():
+                self.fl = fl
+                self.cal["fret_port"] = port
+                self.mark_dirty()
+                self.log_line(f"frets connected on {port}")
+            self.root.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def fret_send(self, *parts):
+        if not self.fl:
+            return self.error("Connect the fret Uno first.")
+        try:
+            self.fl.send(*parts)
+        except Exception as e:  # noqa: BLE001
+            self.error(f"The fret Uno stopped taking commands ({e}). Unplug its USB, plug it back in and reconnect.")
+
+    def fret_next(self, step):
+        """Select the next string with a carriage, left or right."""
+        have = [n for n in range(1, 7) if self.fmap.carriage(n) is not None]
+        n = int(self.fstr_var.get())
+        if have:
+            i = have.index(n) if n in have else 0
+            self.fstr_var.set(str(have[(i + step) % len(have)]))
+
+    def fret_home_one(self):
+        self.fret_send("H", int(self.fdrv_var.get()))
+
+    def fret_pick(self):
+        n = int(self.fstr_var.get())
+        c = self.fmap.carriage(n)
+        if c is None:
+            self.error(f"String {n} has no carriage.")
+        return n, c
+
+    def fret_goto(self):
+        n, c = self.fret_pick()
+        if c is None:
+            return
+        fr = int(self.ffret_var.get())
+        st = self.fmap.steps(n, fr)
+        if st is None:
+            return self.error(f"Fret {fr} on string {n} isn't taught.")
+        self.fret_send("M", c, st)
+
+    def fret_jog(self, mm):
+        n, c = self.fret_pick()
+        if c is not None:
+            self.fret_send("J", c, round(mm * frets.STEPS_MM))
+
+    def fret_teach(self):
+        n, c = self.fret_pick()
+        if c is None or not self.fl:
+            return
+        fr = int(self.ffret_var.get())
+        self.fmap.teach(n, fr, self.fl.pos[c])
+        self.mark_dirty()
+        self.log_line(f"string {n} fret {fr} at {self.fl.pos[c] / frets.STEPS_MM:.1f} mm")
+
+    def fret_now(self, n):
+        """Fret the carriage on string n is pressing, 0 when open or unknown."""
+        car = self.fmap.carriage(n)
+        if car is None or not self.fl or not self.fl.homed >> car & 1:
+            return 0.0
+        return max(self.fmap.fret_at(n, self.fl.pos[car]) or 0.0, 0.0)
+
+    def fret_drop_mm(self, n):
+        """How far fretting lowers string n's top under the pick. Grows like 2^(fret/12) - 1."""
+        k = float((self.cal.get("fret_drop") or {}).get(n, (self.cal.get("fret_drop") or {}).get(str(n), 0.0)))
+        return k * (2 ** (self.fret_now(n) / 12) - 1)
+
+    def fret_drop(self):
+        if not (self.need_hold() and self.link.pose):
+            return
+        n = int(self.fstr_var.get())
+        fr = self.fret_now(n)
+        base = (self.cal.get("string_heights") or {}).get(n)
+        if fr < 1 or base is None:
+            return self.error("Put the carriage on a fret above 1 and set this string's open height first.")
+        top = self.guitar().height(self.link.pose[1])
+        k = (float(base) - top) / (2 ** (fr / 12) - 1)
+        self.cal.setdefault("fret_drop", {})[n] = round(k, 3)
+        self.mark_dirty()
+        self.log_line(f"string {n} drops {base - top:.2f} mm at fret {fr:.1f}, {k:.2f} mm at fret 12")
+
+    def fret_wait(self, car, target, timeout=3.0):
+        """Wait until the Uno reports the carriage at its target. False if it never gets there."""
+        end = time.time() + timeout
+        while time.time() < end and not self.cancel.is_set():
+            if self.fl and self.fl.pos[car] == target:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def fret_scale(self):
+        """Up the taught frets on one string and back down, plucking each note."""
+        if not self.need_hold() or not self.fl:
+            return self.error("Connect and Hold the pick, and connect the fret Uno.") if self.link else None
+        n, car = self.fret_pick()
+        if car is None:
+            return
+        t = self.fmap.taught(n)
+        if not t:
+            return self.error(f"String {n} has no taught frets.")
+        if not self.fl.homed >> car & 1:
+            return self.error(f"Home the carriage on string {n} first.")
+        frs = sorted(t)
+        order = frs + frs[-2::-1]
+        beat = 60.0 / max(float(self.fbpm_var.get() or 80), 1)
+
+        def work():
+            g = self.guitar()
+            late = []
+            nxt = time.time()
+            for fr in order:
+                if self.cancel.is_set():
+                    break
+                self.root.after(0, lambda fr=fr: self.fscale_status.set(f"fret {fr}"))
+                self.fl.send("M", car, t[fr])
+                if not self.fret_wait(car, t[fr]):
+                    raise RuntimeError(f"carriage on string {n} didn't reach fret {fr}")
+                time.sleep(0.03)  # let it settle on the string
+                wait = nxt - time.time()
+                if wait > 0:
+                    time.sleep(wait)
+                elif wait < -0.02:
+                    late.append(fr)
+                    nxt = time.time()
+                g.pluck(n)
+                nxt += beat
+            self.root.after(0, lambda: self.fscale_status.set(
+                f"done, {len(late)} late" if late else "done, all on time"))
+        self.run_bg(f"scale on string {n}", work)
+
+    def fret_riff(self):
+        """Eighth notes bouncing between the selected string and the next one, each hopping between two frets.
+        A carriage moves while the other string plays."""
+        if not self.need_hold() or not self.fl:
+            return
+        a = int(self.fstr_var.get())
+        have = [n for n in range(1, 7) if self.fmap.carriage(n) is not None and len(self.fmap.taught(n)) >= 2
+                and self.fl.homed >> self.fmap.carriage(n) & 1]
+        if a not in have or len(have) < 2:
+            return self.error("Needs this string and one more, each homed with two taught frets.")
+        b = have[(have.index(a) + 1) % len(have)]
+        seq = []
+        for i in range(32):
+            n = a if i % 2 == 0 else b
+            frs = sorted(self.fmap.taught(n))[:2]
+            seq.append((n, frs[(i // 2) % 2] if i % 8 < 4 else frs[0]))
+        beat = 30.0 / max(float(self.fbpm_var.get() or 80), 1)
+
+        def target(i):
+            n, fr = seq[i]
+            return self.fmap.carriage(n), self.fmap.steps(n, fr)
+
+        def work():
+            g = self.guitar()
+            for i in (0, 1):
+                self.fl.send("M", *target(i))
+            nxt = time.time() + 0.3
+            for i, (n, fr) in enumerate(seq):
+                if self.cancel.is_set():
+                    break
+                car, st = target(i)
+                self.fret_wait(car, st, timeout=1.0)
+                time.sleep(max(nxt - time.time(), 0))
+                g.pluck(n)
+                if i + 2 < len(seq):
+                    self.fl.send("M", *target(i + 2))  # this string's next fret, while the other one plays
+                nxt = max(nxt + beat, time.time())
+        self.run_bg(f"riff on strings {a} and {b}", work)
+
+    def fret_unset(self):
+        n, fr = int(self.fstr_var.get()), int(self.ffret_var.get())
+        if self.fmap.unteach(n, fr):
+            self.mark_dirty()
+            self.log_line(f"string {n} fret {fr} unset")
+        else:
+            self.log_line(f"string {n} fret {fr} wasn't set")
+
+    def draw_frets(self):
+        c = self.fcanvas
+        H = max(c.winfo_height(), 120)
+        c.delete("all")
+        X = getattr(self, "main_X", None)
+        if X is None:
+            self.root.after(200, self.draw_frets)
+            return
+        span = max([v for n in range(1, 7) for v in self.fmap.taught(n).values()] + [2000]) * 1.1
+        Y = lambda st: 22 + st / span * (H - 32)  # noqa: E731
+        xs = {int(k): v for k, v in (self.cal.get("strings") or {}).items()}
+        sw = getattr(self.fl, "switches", 0) if self.fl else 0
+        if self.fl and time.time() - self.fl.last > 0.5:
+            c.create_text(8, H - 8, anchor="w", fill=RED, font=("TkDefaultFont", 9),
+                          text="Fret Uno not reporting. " + (self.fl.problem or "No lines at all"))
+        for n in range(1, 7):
+            if n not in xs:
+                continue
+            x = X(xs[n])
+            car = self.fmap.carriage(n)
+            c.create_line(x, Y(0), x, H - 6, fill=STRING if car is not None else GRAY, width=1 + (n > 3))
+            c.create_text(x, 8, text=str(n), fill=MUTED, font=("TkDefaultFont", 8))
+            for fr in range(25):
+                st = self.fmap.steps(n, fr)
+                if st is not None:
+                    c.create_line(x - 7, Y(st), x + 7, Y(st), fill=FG)
+                    c.create_text(x - 9, Y(st), anchor="e", text=str(fr), fill=MUTED, font=("TkDefaultFont", 7))
+            if car is None or not self.fl:
+                continue
+            on = sw >> car & 1
+            c.create_oval(x - 4, Y(0) - 8, x + 4, Y(0), fill=RED if on else BG, outline=RED if on else GRAY)
+            p = self.fl.pos[car]
+            homed = self.fl.homed >> car & 1
+            col = PURPLE_HI if homed else ORANGE
+            c.create_rectangle(x - 6, Y(p) - 4, x + 6, Y(p) + 4, fill=col, outline="")
+            fr = self.fmap.fret_at(n, p)
+            d = self.fret_drop_mm(n)
+            txt = (f"{fr:.1f}" + (f" -{d:.2f}" if d >= 0.01 else "")) if homed and fr is not None else \
+                ("" if homed else "?")
+            c.create_text(x + 9, Y(p), anchor="w", font=("TkDefaultFont", 8), fill=col, text=txt)
+        self.root.after(100, self.draw_frets)
 
     def _build_setup(self, nb):
         f = self._scroll_tab(nb, "Setup")
@@ -888,7 +1176,7 @@ class App:
 
     def jog(self, dx, dphi):
         lk = self.link
-        if not lk or not lk.pose or not lk.enabled:
+        if not lk or not lk.pose or not lk.enabled or self.busy():  # a jog mid task would jam its moves
             return
         now = time.time()
         base = self.jog_target if self.jog_target and now - self.jog_time < 1.0 else lk.pose
@@ -901,7 +1189,7 @@ class App:
     def jog_y(self, dy):
         """Raise or lower the tip by dy mm, with the carriage keeping it over the same spot."""
         lk = self.link
-        if not lk or not lk.pose or not lk.enabled:
+        if not lk or not lk.pose or not lk.enabled or self.busy():
             return
         if not lk.zeroed:
             return self.log_line("zero the pick first, so the tip height is known")
@@ -924,11 +1212,18 @@ class App:
             self.log_line(f"jog: {e}")
 
     def key_jog(self, event, dx, dphi, dy=0.0):
-        if not isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Spinbox, ttk.Combobox)):
-            if dy:
-                self.jog_y(dy)
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Spinbox, ttk.Combobox)):
+            return
+        if self.nb.tab(self.nb.select(), "text") == "Frets":
+            if dy:  # down the neck is down the screen
+                self.fret_jog(-dy * 2)
             else:
-                self.jog(dx, dphi)
+                self.fret_next(1 if dx > 0 else -1)
+            return
+        if dy:
+            self.jog_y(dy)
+        else:
+            self.jog(dx, dphi)
 
     def go_to(self):
         if not self.need_hold():
@@ -941,8 +1236,9 @@ class App:
         self.link.move(x, phi, wait=False)
 
     # ------------------------------------------------------------ play
-    def guitar(self):
-        return Guitar(self.link, self.cfg, self.cal, log=self.log_line, cancel=self.cancel)
+    def guitar(self, drop=True):
+        return Guitar(self.link, self.cfg, self.cal, log=self.log_line, cancel=self.cancel,
+                      drop=self.fret_drop_mm if drop else None)
 
     def update_strings_label(self):
         s, h = self.cal.get("strings") or {}, self.cal.get("string_heights") or {}
@@ -953,7 +1249,7 @@ class App:
     def go_string(self):
         if self.need_hold():
             n = int(self.string_var.get())
-            self.run_bg(f"go to {n}", lambda: self.guitar().hover(n))
+            self.run_bg(f"go to {n}", lambda: self.guitar(drop=False).hover(n))  # open heights, as Set height records
 
     def set_string(self, height_only=False):
         if not (self.need_hold() and self.link.pose):
@@ -966,7 +1262,7 @@ class App:
         if not height_only:
             self.cal.setdefault("strings", {})[n] = tip
         if tilted:
-            self.cal.setdefault("string_heights", {})[n] = top
+            self.cal.setdefault("string_heights", {})[n] = round(top, 2)
         msg = [] if height_only else [f"string {n} at {tip:.2f} mm"]
         if tilted and g.lean_mode in ("hop", "fixed") and (1 if self.link.pose[1] > 0 else -1) != g.play_side():
             msg.append("leaning the other way from how it plays, so the height may be off. Go to puts it on the right side")
@@ -1110,7 +1406,8 @@ class App:
         if not self.need_hold():
             return
         self.angles_changed()
-        demos = Demos(self.link, self.cfg, self.cal, self.cancel, scale=self.speed_var.get(), log=self.log_line)
+        demos = Demos(self.link, self.cfg, self.cal, self.cancel, scale=self.speed_var.get(), log=self.log_line,
+                      drop=self.fret_drop_mm)
         self.run_bg(name, lambda: demos.run(name))
 
     def refresh_songs(self):
@@ -1187,7 +1484,8 @@ class App:
             self.listen_var.set(False)
             return messagebox.showinfo("Diffy pick", "Pick a MIDI input first.")
         if not self.midi:
-            self.midi = MidiIn(self.link, self.cfg, self.cal, log=self.log_line, can_play=lambda: not self.busy())
+            self.midi = MidiIn(self.link, self.cfg, self.cal, log=self.log_line, can_play=lambda: not self.busy(),
+                               drop=self.fret_drop_mm)
         try:
             self.midi.open(name)
         except Exception as e:
@@ -1288,6 +1586,7 @@ class App:
 
         def X(mm):
             return 20 + (mm - lo) * s
+        self.main_X = X
 
         ry = 100
         arm = min(ARM_MM * s, H - ry - 70)

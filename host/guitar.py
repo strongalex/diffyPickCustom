@@ -94,6 +94,20 @@ def gestures(cfg, cal):
     return {**base, **over}
 
 
+class Tops(dict):
+    """Open string tops, lowered live by however far the fret carriage pulls each string down."""
+
+    def __init__(self, base, drop):
+        super().__init__(base)
+        self.drop = drop
+
+    def __getitem__(self, n):
+        return super().__getitem__(n) - self.drop(n)
+
+    def values(self):
+        return [self[n] for n in self]
+
+
 class Guitar:
     """Tip kinematics and gestures.
 
@@ -103,7 +117,7 @@ class Guitar:
     as live targets with the tip held on its path, never as separate moves.
     """
 
-    def __init__(self, link, cfg, cal, log=None, cancel=None):
+    def __init__(self, link, cfg, cal, log=None, cancel=None, drop=None):
         g = gestures(cfg, cal)
         self.link, self.log, self.cancel = link, log, cancel
         self.R = float(g.get("tip_radius", 51.6))
@@ -115,6 +129,8 @@ class Guitar:
         hs = {int(k): float(v) for k, v in (cal.get("string_heights") or {}).items()}
         self.measured = set(hs)
         self.heights = {n: hs.get(n, h0) for n in range(1, 7)}  # string tops, mm above the lowest tip point
+        if drop:
+            self.heights = Tops(self.heights, drop)
         self.lift = min(max(self.heights.values()) + self.clear, hmax)
         self.up = self.deg(self.lift)  # lifted tilt
         self.string_h = sorted(self.heights.values())[2]  # a middle string, for the diagram
@@ -572,6 +588,11 @@ class Guitar:
 
         sign = -math.copysign(1.0, end - start)  # tip trails the motion, unless the carriage can't reach that way
         if not all(self._fits(x, sign * size(x)) for x in (start, end)):
+            cs = [self.carriage_x(x, sign * size(x)) for x in (start, end)]
+            need = max(5.0 - min(cs), max(cs) - (self.link.travel - 5.0))
+            way = "right" if sign > 0 else "left"
+            self._warn(f"strum {'down' if first > last else 'up'} can't trail, so the pick leads and catches. "
+                       f"Move the strings about {need:.0f} mm {way} along the rail")
             sign = -sign
 
         def tilt(x):
@@ -812,9 +833,9 @@ def play_song(g, events, log=print):
 class Demos:
     NAMES = ("sweep", "wiggle", "pluck", "random", "arpeggio", "strum", "combo", "weave")
 
-    def __init__(self, link, cfg, cal, cancel, scale=1.0, log=print):
+    def __init__(self, link, cfg, cal, cancel, scale=1.0, log=print, drop=None):
         self.link, self.cancel, self.scale, self.log = link, cancel, scale, log
-        self.g = Guitar(link, cfg, cal, log=log, cancel=cancel)
+        self.g = Guitar(link, cfg, cal, log=log, cancel=cancel, drop=drop)
         self.lim = merged(cfg, cal, "limits")
 
     def _check(self):
@@ -927,9 +948,9 @@ class MidiIn:
     max_queued are waiting, new ones are dropped instead of falling further behind.
     """
 
-    def __init__(self, link, cfg, cal, log=print, can_play=lambda: True):
+    def __init__(self, link, cfg, cal, log=print, can_play=lambda: True, drop=None):
         m = merged(cfg, cal, "midi")
-        self.link, self.log, self.can_play = link, log, can_play
+        self.link, self.log, self.can_play, self.drop = link, log, can_play, drop
         self.cfg, self.cal = cfg, cal
         self.notes = {int(k): int(v) for k, v in m["notes"].items()}
         self.nearest = bool(m.get("nearest", True))
@@ -983,7 +1004,7 @@ class MidiIn:
             if self.jobs.qsize() >= self.max_queued:
                 self.log(f"note {note} dropped, robot behind")
                 continue
-            guitar = Guitar(lk, self.cfg, self.cal, log=self.log)  # rebuilt each time so new settings apply
+            guitar = Guitar(lk, self.cfg, self.cal, log=self.log, drop=self.drop)  # rebuilt each time so new settings apply
             guitar.side, guitar.tip, guitar.tip_h = side, tip, tip_h
             guitar.ready_wait = 0  # no pause before the first note
             speed = 0.5 + 0.5 * vel / 127  # soft notes pluck up to twice as slow
