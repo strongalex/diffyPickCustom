@@ -7,21 +7,46 @@ host/       GUI and MIDI input
 
 ## New laptop
 
-1. Install [Git](https://git-scm.com/download/win), [Python 3.10 or newer](https://www.python.org/downloads/) with "Add python.exe to PATH" ticked, and the [Arduino IDE](https://www.arduino.cc/en/software).
-2. Get the code and the Python packages.
+In PowerShell, install the tools, then close and reopen it so they're on the PATH.
 
-   ```
-   git clone https://github.com/strongalex/diffyPickCustom.git
-   cd diffyPickCustom/host
-   python -m pip install -r requirements.txt
-   python -m pip install platformio
-   ```
+```
+winget install --id Git.Git -e
+winget install --id Python.Python.3.12 -e
+winget install --id ArduinoSA.CLI -e
+```
 
-3. `host/calibration.yaml` comes with the clone. It holds the strings, heights, pick zero, encoder teach and fret map, so commit it after saving a new calibration.
-4. In the Arduino IDE, open Library Manager and install AccelStepper. The fret Uno's sketch needs it.
-5. Plug in the Mega and the Uno. Each shows up as a COM port in Device Manager. A clone board with no port needs the CH340 driver.
-6. Flashing is only needed if the boards don't already have the current code. See Flash below for the Mega, and open `firmware/frets/frets.ino` in the Arduino IDE to upload to the Uno.
-7. Run `python gui.py` from `host`. Pick the Mega's port at the top and connect, then pick the Uno's port next to Frets and connect.
+Get the code and everything it needs.
+
+```
+git clone https://github.com/strongalex/diffyPickCustom.git
+cd diffyPickCustom
+python -m pip install -r host/requirements.txt
+python -m pip install platformio
+arduino-cli core update-index
+arduino-cli core install arduino:avr
+arduino-cli lib install AccelStepper
+```
+
+If `python` isn't found, use `py` in its place. A clone board that shows no COM port in Device Manager needs the CH340 driver.
+
+Flash the boards if they don't already have the current code. Replace COM5 with the Uno's port.
+
+```
+cd firmware
+python -m platformio run -t upload
+cd ..
+arduino-cli compile --fqbn arduino:avr:uno firmware/frets
+arduino-cli upload -p COM5 --fqbn arduino:avr:uno firmware/frets
+```
+
+Run it.
+
+```
+cd host
+python gui.py
+```
+
+`host/calibration.yaml` comes with the clone and holds the strings, heights, pick zero, encoder teach and fret map. Commit it after saving a new calibration.
 
 ## Wiring
 
