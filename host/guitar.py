@@ -753,7 +753,51 @@ def song_bpm(path):
     return round(midi_notes(path)[1], 1)
 
 
-def load_song(path, bpm=None, tuning=STANDARD, chords="strum"):
+def fret_choices(note, tun, frets):
+    """(score, string, fret) for every way to play a note. 0 exact, 1 an octave off, else 2 + semitones off.
+    A string with a carriage only plays its taught frets. One without plays open."""
+    out = []
+    for s, p in enumerate(tun, 1):
+        for f in (frets[s] if s in frets else {0: None}):  # a carriage with nothing taught can't play
+            d = p + f - note
+            out.append((0 if d == 0 else 1 if d % 12 == 0 else 2 + abs(d), s, f))
+    return out
+
+
+def assign_frets(groups, tun, frets, strings, speed):
+    """Picks a string and fret for every note. Exact pitch first, then whichever carriage has time to get
+    there and moves least. Returns [(t, {string: fret})] and fit counts."""
+    pos = {s: None for s in frets}  # where each carriage is, as a fret, and when its string last played
+    free = {s: -1e9 for s in range(1, 7)}
+    out, fit = [], {"exact": 0, "octave": 0, "nearest": 0}
+    for t, notes in groups:
+        used = {}
+        for n in sorted(notes):
+            best = None
+            for score, s, f in fret_choices(n, tun, frets):
+                if s in used:
+                    continue
+                move = 0.0
+                if s in frets and pos[s] is not None:
+                    move = abs(frets[s][f] - frets[s][pos[s]]) / speed
+                late = max(move + 0.05 - (t - free[s]), 0)  # seconds the carriage would be late
+                cost = (score, late > 0, late, move)
+                if best is None or cost < best[0]:
+                    best = (cost, s, f)
+            if best is None:
+                continue
+            (score, *_), s, f = best
+            used[s] = f
+            fit["exact" if score == 0 else "octave" if score == 1 else "nearest"] += 1
+        for s, f in used.items():
+            free[s] = t
+            if s in frets:
+                pos[s] = f
+        out.append((t, used))
+    return out, fit
+
+
+def load_song(path, bpm=None, tuning=STANDARD, chords="strum", frets=None, fret_speed=90.0):
     """Timed events (seconds, kind, first, last, speed) and a line describing the fit.
     Tabs give strings directly. MIDI notes go to the string tuned closest to them. A chord strums from
     its lowest string to its highest. With chords="roll", a chord whose strings are not side by side
@@ -770,6 +814,8 @@ def load_song(path, bpm=None, tuning=STANDARD, chords="strum"):
     groups, file_bpm = midi_notes(path)
     scale = file_bpm / bpm if bpm else 1.0
     tun = parse_tuning(tuning)
+    if frets:
+        return _fretted_events(groups, scale, tun, frets, fret_speed, chords)
     events, fit, rolls = [], {"exact": 0, "octave": 0, "nearest": 0}, 0
     for t, notes in groups:
         strs = set()
@@ -795,24 +841,64 @@ def load_song(path, bpm=None, tuning=STANDARD, chords="strum"):
     return events, msg
 
 
-def play_song(g, events, log=print):
+def _fretted_events(groups, scale, tun, frets, speed, chords):
+    """Events like load_song's, each with a sixth item, {string: fret} for the carriages it needs.
+    frets maps a string to {fret: steps}. speed is steps/s."""
+    timed = [(t * scale, notes) for t, notes in groups]
+    picks, fit = assign_frets(timed, tun, frets, None, speed)
+    events = []
+    for t, used in picks:
+        strs = sorted(used, reverse=True)
+        need = {s: f for s, f in used.items() if s in frets}
+        if len(strs) == 1:
+            events.append((t, "pluck", strs[0], None, 1.0, need))
+        elif chords != "roll" or len(strs) == strs[0] - strs[-1] + 1:
+            events.append((t, "chord", strs[0], strs[-1], 1.0, need))
+        else:
+            events.append((t, "roll", strs, None, 1.0, need))
+    total = sum(fit.values())
+    return events, (f"{total} notes with frets, {fit['exact']} at their own pitch, {fit['octave']} an octave off, "
+                    f"{fit['nearest']} near")
+
+
+def play_song(g, events, log=print, frets=None):
     """Starts each gesture early enough that its first string sounds on time. A gesture that cannot
-    start in time starts as soon as it can."""
+    start in time starts as soon as it can. With frets (an object with move(string, fret) and
+    there(string, fret)), each carriage heads to its next fret as soon as its string has sounded."""
     if not events:
         return
     g.ready()
+    nxt = {}  # string -> fret it needs next, filled from the back
+    upcoming = []
+    for e in reversed(events):
+        need = e[5] if len(e) > 5 else {}
+        upcoming.append(dict(nxt))
+        nxt.update(need)
+    upcoming.reverse()
+    if frets:
+        for s, f in nxt.items():
+            frets.move(s, f)
+    fret_late = 0
     def lead(kind, a, b):
         return g.lead("pluck", a[0]) if kind == "roll" else g.lead("strum" if kind == "chord" else kind, a, b)
 
     t0 = time.time() + 0.1 + lead(*events[0][1:4]) - events[0][0]
     late = []
-    for t, kind, a, b, speed in events:
+    for i, (t, kind, a, b, speed, *rest) in enumerate(events):
+        need = rest[0] if rest else {}
         if kind == "chord" and g.tip is not None and abs(g.tip - g.strings[a]) > abs(g.tip - g.strings[b]):
             a, b = b, a  # a chord from a MIDI file strums from whichever end is nearer
         start = t0 + t - lead(kind, a, b)
         while time.time() < start:
             g._check()
             time.sleep(min(0.01, max(start - time.time(), 0)))
+        if frets and need:
+            end = time.time() + 1.0
+            while not all(frets.there(s, f) for s, f in need.items()) and time.time() < end:
+                g._check()
+                time.sleep(0.005)
+            if time.time() >= end:
+                fret_late += 1
         lag = time.time() - start
         if lag > 0.03:
             late.append(lag)
@@ -823,9 +909,15 @@ def play_song(g, events, log=print):
                 g.pluck(n, speed)
         else:
             g.strum(first=a, last=b, speed=speed)
+        if frets:
+            for s in need:
+                if s in upcoming[i]:
+                    frets.move(s, upcoming[i][s])  # its next fret, while other strings play
     msg = "song done"
     if late:
         msg += f". {len(late)} of {len(events)} sounded late, worst {max(late) * 1000:.0f} ms"
+    if fret_late:
+        msg += f". {fret_late} waited over 1 s for a carriage"
     log(msg)
 
 

@@ -306,6 +306,16 @@ class App:
         row.pack(fill="x", pady=(0, 6))
         ttk.Button(row, text="Scale", command=self.fret_scale).pack(side="left")
         ttk.Button(row, text="Riff", command=self.fret_riff).pack(side="left", padx=4)
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(0, 6))
+        fs = self.cal.get("fret_speed", {})
+        self.fspeed_var = tk.StringVar(value=str(fs.get("speed", 90)))
+        self.faccel_var = tk.StringVar(value=str(fs.get("accel", 900)))
+        ttk.Label(row, text="Speed mm/s").pack(side="left")
+        ttk.Spinbox(row, from_=10, to=400, increment=10, width=5, textvariable=self.fspeed_var).pack(side="left", padx=4)
+        ttk.Label(row, text="Accel mm/s²").pack(side="left")
+        ttk.Spinbox(row, from_=100, to=5000, increment=100, width=6, textvariable=self.faccel_var).pack(side="left", padx=4)
+        ttk.Button(row, text="Apply", command=self.fret_speed).pack(side="left")
         ttk.Label(row, text="BPM").pack(side="left", padx=(8, 2))
         self.fbpm_var = tk.StringVar(value="80")
         ttk.Spinbox(row, from_=30, to=240, width=4, textvariable=self.fbpm_var).pack(side="left")
@@ -342,8 +352,21 @@ class App:
                 self.cal["fret_port"] = port
                 self.mark_dirty()
                 self.log_line(f"frets connected on {port}")
+                self.fret_speed(quiet=True)
             self.root.after(0, done)
         threading.Thread(target=work, daemon=True).start()
+
+    def fret_speed(self, quiet=False):
+        try:
+            v, a = float(self.fspeed_var.get()), float(self.faccel_var.get())
+        except ValueError:
+            return self.error("Speed and acceleration need numbers.")
+        self.cal["fret_speed"] = {"speed": v, "accel": a}
+        self.mark_dirty()
+        if self.fl:
+            self.fret_send("V", round(v * frets.STEPS_MM), round(a * frets.STEPS_MM))
+            if not quiet:
+                self.log_line(f"frets at {v:g} mm/s, {a:g} mm/s²")
 
     def fret_send(self, *parts):
         if not self.fl:
@@ -405,7 +428,7 @@ class App:
     def fret_drop_mm(self, n):
         """How far fretting lowers string n's top under the pick. Grows like 2^(fret/12) - 1."""
         k = float((self.cal.get("fret_drop") or {}).get(n, (self.cal.get("fret_drop") or {}).get(str(n), 0.0)))
-        return k * (2 ** (self.fret_now(n) / 12) - 1)
+        return min(max(k * (2 ** (self.fret_now(n) / 12) - 1), 0.0), 2.0)  # never more than 2 mm
 
     def fret_drop(self):
         if not (self.need_hold() and self.link.pose):
@@ -413,8 +436,9 @@ class App:
         n = int(self.fstr_var.get())
         fr = self.fret_now(n)
         base = (self.cal.get("string_heights") or {}).get(n)
-        if fr < 1 or base is None:
-            return self.error("Put the carriage on a fret above 1 and set this string's open height first.")
+        if fr < 5 or base is None:
+            return self.error("Measure drop at fret 5 or higher, after setting this string's height. "
+                              "Lower frets drop too little to measure, and small errors blow up.")
         top = self.guitar().height(self.link.pose[1])
         k = (float(base) - top) / (2 ** (fr / 12) - 1)
         self.cal.setdefault("fret_drop", {})[n] = round(k, 3)
@@ -1446,7 +1470,10 @@ class App:
             return
         self.tuning_changed()
         try:
-            events, fit = guitar.load_song(p, max(bpm, 1.0), self.tuning_var.get(), self.chords_var.get())
+            fm = self.fret_song_map()
+            fs = float(self.cal.get("fret_speed", {}).get("speed", 90)) * frets.STEPS_MM
+            events, fit = guitar.load_song(p, max(bpm, 1.0), self.tuning_var.get(), self.chords_var.get(),
+                                           frets=fm, fret_speed=fs)
         except Exception as e:  # a broken file or no mido
             return messagebox.showinfo("Diffy pick", f"Cannot read {p.name}. {e}")
         if not events:
@@ -1458,9 +1485,33 @@ class App:
         self.log_line(f"{p.name} at {bpm:g} BPM. {fit}")
 
         def work():
-            guitar.play_song(g, events, log=self.log_line)
+            guitar.play_song(g, events, log=self.log_line, frets=self.fret_player() if fm else None)
             g.straighten()
         self.run_bg(f"song {p.stem}", work)
+
+    def fret_song_map(self):
+        """{string: {fret: steps}} for every homed carriage, or None when the fret Uno isn't in use."""
+        if not self.fl:
+            return None
+        out = {}
+        for n in range(1, 7):
+            car = self.fmap.carriage(n)
+            t = self.fmap.taught(n)
+            if car is None or not t and not self.fl.homed >> car & 1:
+                continue  # no motor there yet, so it plays open
+            out[n] = t if self.fl.homed >> car & 1 else {}
+        return out or None
+
+    def fret_player(self):
+        app = self
+
+        class Player:
+            def move(self, n, fr):
+                app.fl.send("M", app.fmap.carriage(n), app.fmap.steps(n, fr))
+
+            def there(self, n, fr):
+                return app.fl.pos[app.fmap.carriage(n)] == app.fmap.steps(n, fr)
+        return Player()
 
     def refresh_midi(self):
         try:
