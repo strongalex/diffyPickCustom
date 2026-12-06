@@ -5,6 +5,24 @@ firmware/   Arduino Mega, PlatformIO
 host/       GUI and MIDI input
 ```
 
+## New laptop
+
+1. Install [Git](https://git-scm.com/download/win), [Python 3.10 or newer](https://www.python.org/downloads/) with "Add python.exe to PATH" ticked, and the [Arduino IDE](https://www.arduino.cc/en/software).
+2. Get the code and the Python packages.
+
+   ```
+   git clone https://github.com/strongalex/diffyPickCustom.git
+   cd diffyPickCustom/host
+   python -m pip install -r requirements.txt
+   python -m pip install platformio
+   ```
+
+3. `host/calibration.yaml` comes with the clone. It holds the strings, heights, pick zero, encoder teach and fret map, so commit it after saving a new calibration.
+4. In the Arduino IDE, open Library Manager and install AccelStepper. The fret Uno's sketch needs it.
+5. Plug in the Mega and the Uno. Each shows up as a COM port in Device Manager. A clone board with no port needs the CH340 driver.
+6. Flashing is only needed if the boards don't already have the current code. See Flash below for the Mega, and open `firmware/frets/frets.ino` in the Arduino IDE to upload to the Uno.
+7. Run `python gui.py` from `host`. Pick the Mega's port at the top and connect, then pick the Uno's port next to Frets and connect.
+
 ## Wiring
 
 | Signal | Mega pin |
