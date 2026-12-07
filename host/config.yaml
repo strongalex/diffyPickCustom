@@ -54,3 +54,6 @@ midi:
 
 frets:
   carriage: {5: 0, 2: 1, 4: 2, 6: 3, 3: 4, 1: 5}   # string: Uno driver 0-5. Driver 5 (string 1) has no motor yet
+  ring: 0.5          # default seconds a string rings before its carriage moves on. Set on the Frets tab
+  ring_strict: false # false cuts the move delay short so the next note is on time. true always waits it out
+  settle: 0.05       # default seconds after a carriage arrives before the pluck. Set on the Frets tab

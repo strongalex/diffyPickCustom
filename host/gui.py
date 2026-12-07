@@ -304,8 +304,13 @@ class App:
         ttk.Button(row, text="Unset", command=self.fret_unset).pack(side="left")
         row = ttk.Frame(f)
         row.pack(fill="x", pady=(0, 6))
+        ttk.Label(row, text="BPM").pack(side="left")
+        self.fbpm_var = tk.StringVar(value="80")
+        ttk.Spinbox(row, from_=30, to=240, width=4, textvariable=self.fbpm_var).pack(side="left", padx=4)
         ttk.Button(row, text="Scale", command=self.fret_scale).pack(side="left")
         ttk.Button(row, text="Riff", command=self.fret_riff).pack(side="left", padx=4)
+        self.fscale_status = tk.StringVar()
+        ttk.Label(row, textvariable=self.fscale_status, foreground=MUTED).pack(side="left", padx=4)
         row = ttk.Frame(f)
         row.pack(fill="x", pady=(0, 6))
         fs = self.cal.get("fret_speed", {})
@@ -316,11 +321,15 @@ class App:
         ttk.Label(row, text="Accel mm/s²").pack(side="left")
         ttk.Spinbox(row, from_=100, to=5000, increment=100, width=6, textvariable=self.faccel_var).pack(side="left", padx=4)
         ttk.Button(row, text="Apply", command=self.fret_speed).pack(side="left")
-        ttk.Label(row, text="BPM").pack(side="left", padx=(8, 2))
-        self.fbpm_var = tk.StringVar(value="80")
-        ttk.Spinbox(row, from_=30, to=240, width=4, textvariable=self.fbpm_var).pack(side="left")
-        self.fscale_status = tk.StringVar()
-        ttk.Label(row, textvariable=self.fscale_status, foreground=MUTED).pack(side="left", padx=8)
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(0, 6))
+        self.fring_var = tk.StringVar(value=f"{self.fret_timing('ring'):g}")
+        self.fsettle_var = tk.StringVar(value=f"{self.fret_timing('settle'):g}")
+        for label, var, top in (("Move delay s", self.fring_var, 2.0), ("Settle s", self.fsettle_var, 0.5)):
+            ttk.Label(row, text=label).pack(side="left")
+            ttk.Spinbox(row, from_=0, to=top, increment=0.05, width=5, textvariable=var,
+                        command=self.fret_timing_changed).pack(side="left", padx=(4, 10))
+            var.trace_add("write", lambda *_: self.fret_timing_changed())
         row = ttk.Frame(f)
         row.pack(fill="x")
         for mm in (-5, -1, -0.2, 0.2, 1, 5):
@@ -355,6 +364,18 @@ class App:
                 self.fret_speed(quiet=True)
             self.root.after(0, done)
         threading.Thread(target=work, daemon=True).start()
+
+    def fret_timing(self, key):
+        """Ring: how long a string sounds before its carriage moves on in songs. Settle: wait after arriving."""
+        default = {"ring": 0.5, "settle": 0.05}[key]
+        return float(self.cal.get("fret_timing", {}).get(key, self.cfg.get("frets", {}).get(key, default)))
+
+    def fret_timing_changed(self):
+        try:
+            self.cal["fret_timing"] = {"ring": float(self.fring_var.get()), "settle": float(self.fsettle_var.get())}
+            self.mark_dirty()
+        except ValueError:
+            pass
 
     def fret_speed(self, quiet=False):
         try:
@@ -428,6 +449,7 @@ class App:
     def fret_drop_mm(self, n):
         """How far fretting lowers string n's top under the pick. Grows like 2^(fret/12) - 1."""
         k = float((self.cal.get("fret_drop") or {}).get(n, (self.cal.get("fret_drop") or {}).get(str(n), 0.0)))
+        k = min(k, 2.0)  # no string drops more than this at fret 12
         return min(max(k * (2 ** (self.fret_now(n) / 12) - 1), 0.0), 2.0)  # never more than 2 mm
 
     def fret_drop(self):
@@ -553,6 +575,10 @@ class App:
         Y = lambda st: 22 + st / span * (H - 32)  # noqa: E731
         xs = {int(k): v for k, v in (self.cal.get("strings") or {}).items()}
         sw = getattr(self.fl, "switches", 0) if self.fl else 0
+        try:
+            tun = guitar.parse_tuning(self.tuning_var.get())
+        except Exception:  # noqa: BLE001
+            tun = None
         if self.fl and time.time() - self.fl.last > 0.5:
             c.create_text(8, H - 8, anchor="w", fill=RED, font=("TkDefaultFont", 9),
                           text="Fret Uno not reporting. " + (self.fl.problem or "No lines at all"))
@@ -580,6 +606,8 @@ class App:
             d = self.fret_drop_mm(n)
             txt = (f"{fr:.1f}" + (f" -{d:.2f}" if d >= 0.01 else "")) if homed and fr is not None else \
                 ("" if homed else "?")
+            if homed and fr is not None and fr == int(fr) and tun:
+                txt = f"{int(fr)} {guitar.note_name(tun[n - 1] + int(fr))}" + (f" -{d:.2f}" if d >= 0.01 else "")
             c.create_text(x + 9, Y(p), anchor="w", font=("TkDefaultFont", 8), fill=col, text=txt)
         self.root.after(100, self.draw_frets)
 
@@ -1291,6 +1319,10 @@ class App:
         if tilted and g.lean_mode in ("hop", "fixed") and (1 if self.link.pose[1] > 0 else -1) != g.play_side():
             msg.append("leaning the other way from how it plays, so the height may be off. Go to puts it on the right side")
         msg.append(f"top {top:.2f} mm" if tilted else "height unchanged, tilt until the tip rests on the string")
+        hs = {int(k): float(v) for k, v in (self.cal.get("string_heights") or {}).items()}
+        near = [hs[m] for m in (n - 1, n + 1) if m in hs]
+        if tilted and near and abs(top - sum(near) / len(near)) > 0.8:
+            msg.append(f"that's {top - sum(near) / len(near):+.1f} mm from its neighbours, so check it")
         self.log_line(", ".join(msg))
         self.mark_dirty()
         self.update_strings_label()
@@ -1473,7 +1505,7 @@ class App:
             fm = self.fret_song_map()
             fs = float(self.cal.get("fret_speed", {}).get("speed", 90)) * frets.STEPS_MM
             events, fit = guitar.load_song(p, max(bpm, 1.0), self.tuning_var.get(), self.chords_var.get(),
-                                           frets=fm, fret_speed=fs)
+                                           frets=fm, fret_speed=fs, fret_ring=self.fret_timing("ring"))
         except Exception as e:  # a broken file or no mido
             return messagebox.showinfo("Diffy pick", f"Cannot read {p.name}. {e}")
         if not events:
@@ -1507,10 +1539,24 @@ class App:
 
         class Player:
             def move(self, n, fr):
-                app.fl.send("M", app.fmap.carriage(n), app.fmap.steps(n, fr))
+                car = app.fmap.carriage(n)
+                app.link.note(ev="fret_move", string=n, fret=fr, at=app.fl.pos[car], to=app.fmap.steps(n, fr))
+                app.fl.send("M", car, app.fmap.steps(n, fr))
 
             def there(self, n, fr):
                 return app.fl.pos[app.fmap.carriage(n)] == app.fmap.steps(n, fr)
+
+            def eta(self, n, fr):
+                """Seconds to get there from where the carriage is, for a trapezoid move."""
+                fs = app.cal.get("fret_speed", {})
+                v = float(fs.get("speed", 90)) * frets.STEPS_MM
+                a = float(fs.get("accel", 900)) * frets.STEPS_MM
+                d = abs(app.fmap.steps(n, fr) - app.fl.pos[app.fmap.carriage(n)])
+                return 2 * (d / a) ** 0.5 if d < v * v / a else d / v + v / a
+
+            ring = app.fret_timing("ring")
+            strict = bool(app.cfg.get("frets", {}).get("ring_strict", False))
+            settle = app.fret_timing("settle")
         return Player()
 
     def refresh_midi(self):

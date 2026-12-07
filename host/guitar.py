@@ -764,40 +764,76 @@ def fret_choices(note, tun, frets):
     return out
 
 
-def assign_frets(groups, tun, frets, strings, speed):
-    """Picks a string and fret for every note. Exact pitch first, then whichever carriage has time to get
-    there and moves least. Returns [(t, {string: fret})] and fit counts."""
-    pos = {s: None for s in frets}  # where each carriage is, as a fret, and when its string last played
-    free = {s: -1e9 for s in range(1, 7)}
-    out, fit = [], {"exact": 0, "octave": 0, "nearest": 0}
+def assign_frets(groups, tun, frets, strings, speed, ring=0.0, beam=64):
+    """Picks a string and fret for every note, looking ahead with a beam search over whole songs.
+    Exact pitch matters most, then not cutting a ringing note short or arriving late, then moving less.
+    A carriage leaves `ring` seconds after its string's last note. Returns [(t, {string: fret})] and fit counts."""
+    ss = sorted(frets)
+    idx = {s: i for i, s in enumerate(ss)}
+
+    def options(n):
+        c = sorted(fret_choices(n, tun, frets))
+        if not c:
+            return []
+        top = c[0][0]
+        return [x for x in c if x[0] == top][:6] if top <= 1 else c[:3]
+
+    # state: (cost, pos, free, parent, used, scores)
+    states = [(0.0, (None,) * len(ss), (-1e9,) * 7, None, None, ())]
     for t, notes in groups:
-        used = {}
-        for n in sorted(notes):
-            best = None
-            for score, s, f in fret_choices(n, tun, frets):
-                if s in used:
-                    continue
-                move = 0.0
-                if s in frets and pos[s] is not None:
-                    move = abs(frets[s][f] - frets[s][pos[s]]) / speed
-                late = max(move + 0.05 - (t - free[s]), 0)  # seconds the carriage would be late
-                cost = (score, late > 0, late, move)
-                if best is None or cost < best[0]:
-                    best = (cost, s, f)
-            if best is None:
-                continue
-            (score, *_), s, f = best
-            used[s] = f
-            fit["exact" if score == 0 else "octave" if score == 1 else "nearest"] += 1
-        for s, f in used.items():
-            free[s] = t
-            if s in frets:
-                pos[s] = f
-        out.append((t, used))
+        opts = [options(n) for n in sorted(notes)]
+        grown = {}
+        for st in states:
+            cost0, pos, free = st[0], st[1], st[2]
+
+            def walk(k, used, cost, scores, out):
+                if len(out) > 60:
+                    return
+                if k == len(opts):
+                    out.append((cost, dict(used), scores))
+                    return
+                for score, s, f in opts[k]:
+                    if s in used:
+                        continue
+                    move = hold = 0.0
+                    if s in idx and pos[idx[s]] is not None and f != pos[idx[s]]:
+                        move = abs(frets[s][f] - frets[s][pos[idx[s]]]) / speed
+                        hold = ring
+                    late = max(hold + move + 0.05 - (t - free[s]), 0.0)
+                    c = 100.0 * score + (20.0 + 50.0 * late if late > 0 else 0.0) + move
+                    used[s] = f
+                    walk(k + 1, used, cost + c, scores + (score,), out)
+                    del used[s]
+                if not any(s not in used for _, s, _ in opts[k]):
+                    walk(k + 1, used, cost + 1000.0, scores, out)  # nowhere to put this note
+
+            out = []
+            walk(0, {}, cost0, (), out)
+            for cost, used, scores in out:
+                p, fr = list(pos), list(free)
+                for s, f in used.items():
+                    fr[s] = t
+                    if s in idx:
+                        p[idx[s]] = f
+                key = (tuple(p), tuple(round(x, 1) for x in fr))
+                if key not in grown or cost < grown[key][0]:
+                    grown[key] = (cost, tuple(p), tuple(fr), st, used, scores)
+        states = sorted(grown.values(), key=lambda x: x[0])[:beam] or states
+    best = states[0]
+    chain = []
+    while best[3] is not None:
+        chain.append(best)
+        best = best[3]
+    chain.reverse()
+    out, fit = [], {"exact": 0, "octave": 0, "nearest": 0}
+    for (t, _), st in zip(groups, chain):
+        out.append((t, st[4]))
+        for sc in st[5]:
+            fit["exact" if sc == 0 else "octave" if sc == 1 else "nearest"] += 1
     return out, fit
 
 
-def load_song(path, bpm=None, tuning=STANDARD, chords="strum", frets=None, fret_speed=90.0):
+def load_song(path, bpm=None, tuning=STANDARD, chords="strum", frets=None, fret_speed=90.0, fret_ring=0.0):
     """Timed events (seconds, kind, first, last, speed) and a line describing the fit.
     Tabs give strings directly. MIDI notes go to the string tuned closest to them. A chord strums from
     its lowest string to its highest. With chords="roll", a chord whose strings are not side by side
@@ -815,7 +851,7 @@ def load_song(path, bpm=None, tuning=STANDARD, chords="strum", frets=None, fret_
     scale = file_bpm / bpm if bpm else 1.0
     tun = parse_tuning(tuning)
     if frets:
-        return _fretted_events(groups, scale, tun, frets, fret_speed, chords)
+        return _fretted_events(groups, scale, tun, frets, fret_speed, chords, fret_ring)
     events, fit, rolls = [], {"exact": 0, "octave": 0, "nearest": 0}, 0
     for t, notes in groups:
         strs = set()
@@ -841,11 +877,11 @@ def load_song(path, bpm=None, tuning=STANDARD, chords="strum", frets=None, fret_
     return events, msg
 
 
-def _fretted_events(groups, scale, tun, frets, speed, chords):
+def _fretted_events(groups, scale, tun, frets, speed, chords, ring=0.0):
     """Events like load_song's, each with a sixth item, {string: fret} for the carriages it needs.
     frets maps a string to {fret: steps}. speed is steps/s."""
     timed = [(t * scale, notes) for t, notes in groups]
-    picks, fit = assign_frets(timed, tun, frets, None, speed)
+    picks, fit = assign_frets(timed, tun, frets, None, speed, ring)
     events = []
     for t, used in picks:
         strs = sorted(used, reverse=True)
@@ -857,8 +893,9 @@ def _fretted_events(groups, scale, tun, frets, speed, chords):
         else:
             events.append((t, "roll", strs, None, 1.0, need))
     total = sum(fit.values())
+    dropped = sum(len(n) for _, n in groups) - total
     return events, (f"{total} notes with frets, {fit['exact']} at their own pitch, {fit['octave']} an octave off, "
-                    f"{fit['nearest']} near")
+                    f"{fit['nearest']} near" + (f". {dropped} chord notes had no free string" if dropped else ""))
 
 
 def play_song(g, events, log=print, frets=None):
@@ -868,17 +905,23 @@ def play_song(g, events, log=print, frets=None):
     if not events:
         return
     g.ready()
-    nxt = {}  # string -> fret it needs next, filled from the back
+    nxt = {}  # string -> (song time, fret) it needs next, filled from the back
     upcoming = []
     for e in reversed(events):
         need = e[5] if len(e) > 5 else {}
         upcoming.append(dict(nxt))
-        nxt.update(need)
+        nxt.update({s: (e[0], f) for s, f in need.items()})
     upcoming.reverse()
     if frets:
-        for s, f in nxt.items():
+        for s, (_, f) in nxt.items():
             frets.move(s, f)
     fret_late = 0
+    queued = []  # (wall time, string, fret) moves held back while a string rings
+
+    def service():
+        for q in [q for q in queued if q[0] <= time.time()]:
+            queued.remove(q)
+            frets.move(q[1], q[2])
     def lead(kind, a, b):
         return g.lead("pluck", a[0]) if kind == "roll" else g.lead("strum" if kind == "chord" else kind, a, b)
 
@@ -891,14 +934,27 @@ def play_song(g, events, log=print, frets=None):
         start = t0 + t - lead(kind, a, b)
         while time.time() < start:
             g._check()
+            if frets:
+                service()
             time.sleep(min(0.01, max(start - time.time(), 0)))
         if frets and need:
-            end = time.time() + 1.0
+            for q in [q for q in queued if q[1] in need]:
+                queued.remove(q)
+                frets.move(q[1], q[2])  # needed now, ringing or not
+            w0 = time.time()
+            end = w0 + 1.0
+            waited = False
             while not all(frets.there(s, f) for s, f in need.items()) and time.time() < end:
+                waited = True
                 g._check()
+                service()
                 time.sleep(0.005)
             if time.time() >= end:
                 fret_late += 1
+            elif waited:
+                time.sleep(frets.settle)  # only a carriage that just arrived needs to settle
+            if waited:
+                g.link.note(ev="fret_wait", strings=sorted(need), s=round(time.time() - w0, 3))
         lag = time.time() - start
         if lag > 0.03:
             late.append(lag)
@@ -910,9 +966,14 @@ def play_song(g, events, log=print, frets=None):
         else:
             g.strum(first=a, last=b, speed=speed)
         if frets:
+            now = time.time()
             for s in need:
                 if s in upcoming[i]:
-                    frets.move(s, upcoming[i][s])  # its next fret, while other strings play
+                    tn, f = upcoming[i][s]
+                    latest = t0 + tn - lead("pluck", s, None) - frets.eta(s, f) - 0.05
+                    when = now + frets.ring if frets.strict else max(min(now + frets.ring, latest), now)
+                    queued.append((when, s, f))  # let it ring first
+            service()
     msg = "song done"
     if late:
         msg += f". {len(late)} of {len(events)} sounded late, worst {max(late) * 1000:.0f} ms"

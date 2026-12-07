@@ -15,10 +15,24 @@ const long MAX_STEPS = 9000;
 const float HOME_SPEED = 800;
 const long BACKOFF = 100;
 
-AccelStepper m[6] = {
-  AccelStepper(AccelStepper::DRIVER, 2, 3), AccelStepper(AccelStepper::DRIVER, 4, 5),
-  AccelStepper(AccelStepper::DRIVER, 6, 7), AccelStepper(AccelStepper::DRIVER, 8, 9),
-  AccelStepper(AccelStepper::DRIVER, 10, 11), AccelStepper(AccelStepper::DRIVER, 12, 13)};
+// Steps go straight to the port registers. digitalWrite is slow enough that six motors share too little CPU.
+volatile uint8_t* stepPort[6];
+volatile uint8_t* dirPort[6];
+uint8_t stepMask[6], dirMask[6];
+
+void pulse(uint8_t i, bool fwd) {
+  if (fwd != FLIP[i]) *dirPort[i] |= dirMask[i];
+  else *dirPort[i] &= ~dirMask[i];
+  *stepPort[i] |= stepMask[i];
+  delayMicroseconds(2);
+  *stepPort[i] &= ~stepMask[i];
+}
+
+template <uint8_t I> void fwd() { pulse(I, true); }
+template <uint8_t I> void bwd() { pulse(I, false); }
+
+AccelStepper m[6] = {AccelStepper(fwd<0>, bwd<0>), AccelStepper(fwd<1>, bwd<1>), AccelStepper(fwd<2>, bwd<2>),
+                     AccelStepper(fwd<3>, bwd<3>), AccelStepper(fwd<4>, bwd<4>), AccelStepper(fwd<5>, bwd<5>)};
 
 enum { IDLE, CLEAR, SEEK };
 uint8_t state[6];
@@ -83,14 +97,24 @@ void setup() {
   Serial.begin(115200);
   for (uint8_t i = 0; i < 6; ++i) pinMode(HOME_PIN[i], INPUT_PULLUP);  // report every switch, even without a motor
   for (uint8_t i = 0; i < N; ++i) {
-    m[i].setPinsInverted(FLIP[i], false, false);
+    uint8_t sp = 2 + 2 * i, dp = 3 + 2 * i;
+    pinMode(sp, OUTPUT);
+    pinMode(dp, OUTPUT);
+    stepPort[i] = portOutputRegister(digitalPinToPort(sp));
+    dirPort[i] = portOutputRegister(digitalPinToPort(dp));
+    stepMask[i] = digitalPinToBitMask(sp);
+    dirMask[i] = digitalPinToBitMask(dp);
     m[i].setMaxSpeed(2000);
     m[i].setAcceleration(20000);
   }
 }
 
 void loop() {
-  readSwitches();
+  static uint32_t lastRead = 0;
+  if (micros() - lastRead >= 500) {  // switches every 0.5 ms leaves the loop free for stepping
+    lastRead = micros();
+    readSwitches();
+  }
   for (uint8_t i = 0; i < N; ++i) {
     if (state[i] == SEEK) {
       if (pressed(i)) {
