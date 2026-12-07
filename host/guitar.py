@@ -1097,13 +1097,16 @@ def midi_inputs():
 class MidiIn:
     """Plays notes from a MIDI input, such as a loopMIDI port that Ableton sends to.
 
-    Mapped notes pluck their string. Strum notes strum. Notes play one at a time, and when more than
-    max_queued are waiting, new ones are dropped instead of falling further behind.
+    Mapped notes pluck their string (moving a homed fret carriage first when available).
+    Strum notes strum. Notes play one at a time, and when more than max_queued are waiting,
+    new ones are dropped instead of falling further behind.
     """
 
-    def __init__(self, link, cfg, cal, log=print, can_play=lambda: True, drop=None):
+    def __init__(self, link, cfg, cal, log=print, can_play=lambda: True, drop=None,
+                 fret_map=None, fret_player=None):
         m = merged(cfg, cal, "midi")
         self.link, self.log, self.can_play, self.drop = link, log, can_play, drop
+        self.fret_map, self.fret_player = fret_map, fret_player
         self.cfg, self.cal = cfg, cal
         self.notes = {int(k): int(v) for k, v in m["notes"].items()}
         self.nearest = bool(m.get("nearest", True))
@@ -1146,18 +1149,71 @@ class MidiIn:
             return "pluck", self.notes[min(self.notes, key=lambda n: abs(n - note))]
         return None
 
+    def _pick_fret(self, note, fm, fp):
+        """Pick (string, fret_or_None) minimizing pitch error first, then carriage travel time."""
+        tun = parse_tuning(merged(self.cfg, self.cal, "tuning") or STANDARD)
+        choices = fret_choices(note, tun, fm)
+        if not choices:
+            return None
+        _, s, f = min(choices, key=lambda c: (c[0], fp.eta(c[1], c[2]) if c[1] in fm else 0.0))
+        return s, (f if s in fm else None)
+
+    def _move_fret(self, s, f, fp, timeout=1.0):
+        """Command carriage on string s to fret f and wait for arrival + settle."""
+        if fp.there(s, f):
+            return True
+        fp.move(s, f)
+        end = time.time() + timeout
+        while self.alive and not fp.there(s, f) and time.time() < end:
+            time.sleep(0.005)
+        if not fp.there(s, f):
+            self.log(f"MIDI fret timeout: string {s} fret {f}")
+            return False
+        if fp.settle > 0:
+            time.sleep(fp.settle)
+        return True
+
     def _play(self):
         side, tip, tip_h = 1, None, None
         while self.alive:
             note, vel = self.jobs.get()
-            act = self.action(note)
             lk = self.link
-            if lk is None or not act or not self.can_play() or not (lk.homed and lk.zeroed and lk.enabled):
+            if lk is None or not self.can_play() or not (lk.homed and lk.zeroed and lk.enabled):
                 continue
             if self.jobs.qsize() >= self.max_queued:
                 self.log(f"note {note} dropped, robot behind")
                 continue
-            guitar = Guitar(lk, self.cfg, self.cal, log=self.log, drop=self.drop)  # rebuilt each time so new settings apply
+
+            act = None
+            fret_target = None
+            fm = self.fret_map() if self.fret_map else None
+            fp = self.fret_player() if (fm and any(fm.values()) and self.fret_player) else None
+
+            if note == self.strum_down:
+                act = ("strum", True)
+            elif note == self.strum_up:
+                act = ("strum", False)
+            elif fp:
+                picked = self._pick_fret(note, fm, fp)
+                if picked:
+                    s, f = picked
+                    act = ("pluck", s)
+                    fret_target = f
+                    self.last = f"{note_name(note)} -> s{s}" + (f" f{f}" if f is not None else " open")
+            else:
+                act = self.action(note)
+
+            if not act:
+                continue
+
+            if fret_target is not None:
+                try:
+                    self._move_fret(act[1], fret_target, fp)
+                except Exception as e:
+                    self.log(f"MIDI fret {note}: {e}")
+                    continue
+
+            guitar = Guitar(lk, self.cfg, self.cal, log=self.log, drop=self.drop)  # rebuilt after fret arrives
             guitar.side, guitar.tip, guitar.tip_h = side, tip, tip_h
             guitar.ready_wait = 0  # no pause before the first note
             speed = 0.5 + 0.5 * vel / 127  # soft notes pluck up to twice as slow

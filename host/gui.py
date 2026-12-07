@@ -1582,7 +1582,7 @@ class App:
             return messagebox.showinfo("Diffy pick", "Pick a MIDI input first.")
         if not self.midi:
             self.midi = MidiIn(self.link, self.cfg, self.cal, log=self.log_line, can_play=lambda: not self.busy(),
-                               drop=self.fret_drop_mm)
+                               drop=self.fret_drop_mm, fret_map=self.fret_song_map, fret_player=self.fret_player)
         try:
             self.midi.open(name)
         except Exception as e:
