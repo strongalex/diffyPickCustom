@@ -1,12 +1,12 @@
 # Written by the GUI. Overrides config.yaml
-port: COM3
+port: COM4
 gestures:
-  pluck_shape: u
-  pluck_width: 1.0
+  pluck_shape: low
+  pluck_width: 0.9
   tip_radius: 53.11
   pluck_lean: fixed
   clear_mm: 1.6
-  dig_mm: 1.6
+  dig_mm: 1.4
   strum_dig_mm: 0.0
 uart:
   baud_a: 19200
@@ -124,7 +124,7 @@ frets:
       '3': 5429
       '14': 302
       '15': 90
-fret_port: COM4
+fret_port: COM6
 fret_drop:
   6: 0.643
   5: 1.382
@@ -135,6 +135,6 @@ fret_speed:
   speed: 400.0
   accel: 3000.0
 fret_timing:
-  ring: 1.0
-  settle: 0.05
+  ring: 0.85
+  settle: 0.0
 song_chords: strum
