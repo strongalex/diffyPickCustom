@@ -1,8 +1,8 @@
 # Written by the GUI. Overrides config.yaml
-port: COM4
+port: COM3
 gestures:
-  pluck_shape: low
-  pluck_width: 0.9
+  pluck_shape: u
+  pluck_width: 0.85
   tip_radius: 53.11
   pluck_lean: fixed
   clear_mm: 1.6
@@ -15,23 +15,23 @@ uart:
   addr_b: e1
   use: true
 strings:
-  1: 33.42
-  2: 42.85
-  3: 53.28
-  4: 62.42
-  5: 70.0
-  6: 81.33
+  1: 32.92
+  2: 43.92
+  3: 54.58
+  4: 63.72
+  5: 73.3
+  6: 82.74
 string_heights:
-  6: 1.07
+  6: 1.74
   5: 2.8
   3: 1.1
   4: 1.51
-  2: 2.6
-  1: 1.29
+  2: 2.06
+  1: 1.73
 enc_ref:
   counts:
-  - 36610
-  - 29768
+  - 46611
+  - 19337
   dir:
   - -1
   - -1
@@ -41,7 +41,6 @@ enc_ref:
   - 1
   - -1
   - -1
-  x: 13.103
 travel: 116.4
 frets:
   carriage:
@@ -124,7 +123,23 @@ frets:
       '3': 5429
       '14': 302
       '15': 90
-fret_port: COM6
+  suppressed:
+    '5':
+    - 7
+    - 8
+    - 9
+    - 10
+    - 11
+    - 12
+    - 13
+    - 14
+    - 15
+    '6':
+    - 9
+    - 10
+    - 11
+    - 12
+fret_port: COM4
 fret_drop:
   6: 0.643
   5: 1.382

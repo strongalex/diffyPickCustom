@@ -304,6 +304,12 @@ class App:
         ttk.Button(row, text="Unset", command=self.fret_unset).pack(side="left")
         row = ttk.Frame(f)
         row.pack(fill="x", pady=(0, 6))
+        ttk.Button(row, text="Suppress", command=lambda: self.fret_suppress(True)).pack(side="left")
+        ttk.Button(row, text="Restore", command=lambda: self.fret_suppress(False)).pack(side="left", padx=4)
+        self.fsup_var = tk.StringVar()
+        ttk.Label(row, textvariable=self.fsup_var, foreground=MUTED).pack(side="left", padx=4)
+        row = ttk.Frame(f)
+        row.pack(fill="x", pady=(0, 6))
         ttk.Label(row, text="BPM").pack(side="left")
         self.fbpm_var = tk.StringVar(value="80")
         ttk.Spinbox(row, from_=30, to=240, width=4, textvariable=self.fbpm_var).pack(side="left", padx=4)
@@ -339,7 +345,7 @@ class App:
         ttk.Button(f, text="Measure drop", command=self.fret_drop).pack(anchor="w", pady=6)
         ttk.Label(f, foreground=MUTED, wraplength=400, text="Home, then for each string jog to every fret it "
                   "can reach, just behind the fret wire until it rings clean, and Set here. Only taught frets "
-                  "are used. Measure drop: with the "
+                  "are used, and a suppressed fret keeps its position but is never played. Measure drop: with the "
                   "carriage on a high fret, rest the pick on the string at its top as for Set height, then press it. "
                   "The picker then lowers that string's top as the carriage frets higher.").pack(anchor="w")
         self.root.after(100, self.draw_frets)
@@ -422,6 +428,8 @@ class App:
         fr = int(self.ffret_var.get())
         st = self.fmap.steps(n, fr)
         if st is None:
+            if self.fmap.is_suppressed(n, fr):
+                return self.error(f"Fret {fr} on string {n} is suppressed. Restore it to use it.")
             return self.error(f"Fret {fr} on string {n} isn't taught.")
         self.fret_send("M", c, st)
 
@@ -437,7 +445,8 @@ class App:
         fr = int(self.ffret_var.get())
         self.fmap.teach(n, fr, self.fl.pos[c])
         self.mark_dirty()
-        self.log_line(f"string {n} fret {fr} at {self.fl.pos[c] / frets.STEPS_MM:.1f} mm")
+        self.log_line(f"string {n} fret {fr} at {self.fl.pos[c] / frets.STEPS_MM:.1f} mm"
+                      + (" (still suppressed)" if self.fmap.is_suppressed(n, fr) else ""))
 
     def fret_now(self, n):
         """Fret the carriage on string n is pressing, 0 when open or unknown."""
@@ -483,9 +492,9 @@ class App:
         n, car = self.fret_pick()
         if car is None:
             return
-        t = self.fmap.taught(n)
+        t = self.fmap.usable(n)
         if not t:
-            return self.error(f"String {n} has no taught frets.")
+            return self.error(f"String {n} has no usable frets (taught and not suppressed).")
         if not self.fl.homed >> car & 1:
             return self.error(f"Home the carriage on string {n} first.")
         frs = sorted(t)
@@ -522,7 +531,7 @@ class App:
         if not self.need_hold() or not self.fl:
             return
         a = int(self.fstr_var.get())
-        have = [n for n in range(1, 7) if self.fmap.carriage(n) is not None and len(self.fmap.taught(n)) >= 2
+        have = [n for n in range(1, 7) if self.fmap.carriage(n) is not None and len(self.fmap.usable(n)) >= 2
                 and self.fl.homed >> self.fmap.carriage(n) & 1]
         if a not in have or len(have) < 2:
             return self.error("Needs this string and one more, each homed with two taught frets.")
@@ -530,7 +539,7 @@ class App:
         seq = []
         for i in range(32):
             n = a if i % 2 == 0 else b
-            frs = sorted(self.fmap.taught(n))[:2]
+            frs = sorted(self.fmap.usable(n))[:2]
             seq.append((n, frs[(i // 2) % 2] if i % 8 < 4 else frs[0]))
         beat = 30.0 / max(float(self.fbpm_var.get() or 80), 1)
 
@@ -563,7 +572,30 @@ class App:
         else:
             self.log_line(f"string {n} fret {fr} wasn't set")
 
+    def fret_suppress(self, on):
+        """Suppress or restore the selected fret. A suppressed fret keeps its taught position."""
+        n, fr = int(self.fstr_var.get()), int(self.ffret_var.get())
+        if on:
+            if self.fmap.suppress(n, fr):
+                self.mark_dirty()
+                self.log_line(f"string {n} fret {fr} suppressed, position kept")
+            elif self.fmap.is_suppressed(n, fr):
+                self.log_line(f"string {n} fret {fr} is already suppressed")
+            else:
+                self.log_line(f"string {n} fret {fr} isn't taught, nothing to suppress")
+        else:
+            if self.fmap.unsuppress(n, fr):
+                self.mark_dirty()
+                self.log_line(f"string {n} fret {fr} restored")
+            else:
+                self.log_line(f"string {n} fret {fr} wasn't suppressed")
+
     def draw_frets(self):
+        try:
+            sup = sorted(self.fmap.suppressed(int(self.fstr_var.get())))
+            self.fsup_var.set("suppressed: " + ", ".join(map(str, sup)) if sup else "")
+        except ValueError:
+            pass  # spinbox mid-edit
         c = self.fcanvas
         H = max(c.winfo_height(), 120)
         c.delete("all")
@@ -589,11 +621,11 @@ class App:
             car = self.fmap.carriage(n)
             c.create_line(x, Y(0), x, H - 6, fill=STRING if car is not None else GRAY, width=1 + (n > 3))
             c.create_text(x, 8, text=str(n), fill=MUTED, font=("TkDefaultFont", 8))
-            for fr in range(25):
-                st = self.fmap.steps(n, fr)
-                if st is not None:
-                    c.create_line(x - 7, Y(st), x + 7, Y(st), fill=FG)
-                    c.create_text(x - 9, Y(st), anchor="e", text=str(fr), fill=MUTED, font=("TkDefaultFont", 7))
+            off = self.fmap.suppressed(n)
+            for fr, st in self.fmap.taught(n).items():  # suppressed frets stay drawn, dimmed
+                c.create_line(x - 7, Y(st), x + 7, Y(st), fill=GRAY if fr in off else FG)
+                c.create_text(x - 9, Y(st), anchor="e", text=str(fr), fill=GRAY if fr in off else MUTED,
+                              font=("TkDefaultFont", 7))
             if car is None or not self.fl:
                 continue
             on = sw >> car & 1
@@ -1528,7 +1560,7 @@ class App:
         out = {}
         for n in range(1, 7):
             car = self.fmap.carriage(n)
-            t = self.fmap.taught(n)
+            t = self.fmap.usable(n)  # suppressed frets are left out, so songs and MIDI can't ask for them
             if car is None or not t and not self.fl.homed >> car & 1:
                 continue  # no motor there yet, so it plays open
             out[n] = t if self.fl.homed >> car & 1 else {}

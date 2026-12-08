@@ -5,6 +5,8 @@
 //   M i steps    move to an absolute position
 //   J i steps    move by an offset, allowed before homing
 //   V speed acc  max speed (steps/s) and acceleration (steps/s^2)
+// Motion: AccelStepper only generates pulses (runSpeed). The accel ramp is computed here
+// every ~1 ms for all carriages, so every carriage can step on every loop pass.
 // Reports "F p0 .. p5 homedmask switchmask" every 50 ms (unused carriages read 0).
 #include <AccelStepper.h>
 
@@ -34,6 +36,12 @@ template <uint8_t I> void bwd() { pulse(I, false); }
 AccelStepper m[6] = {AccelStepper(fwd<0>, bwd<0>), AccelStepper(fwd<1>, bwd<1>), AccelStepper(fwd<2>, bwd<2>),
                      AccelStepper(fwd<3>, bwd<3>), AccelStepper(fwd<4>, bwd<4>), AccelStepper(fwd<5>, bwd<5>)};
 
+// Own trapezoid ramp: AccelStepper::run() redoes float/sqrt math on every step, which caps the
+// loop at a few kHz total. Here the ramp is updated every ~1 ms and runSpeed() just times pulses.
+float vel[6];            // current signed speed, steps/s
+float maxV = 2000;       // steps/s
+float accel = 20000;     // steps/s^2
+
 enum { IDLE, CLEAR, SEEK };
 uint8_t state[6];
 uint8_t homed = 0;
@@ -45,10 +53,12 @@ uint32_t lowSince[6];
 bool lowNow[6];
 
 // pressed only after reading low for 2 ms straight, so noise spikes don't count
+// A0..A5 are PC0..PC5 on the Uno, so one PINC read covers all six switches.
 void readSwitches() {
   uint32_t now = micros();
+  uint8_t pins = PINC;
   for (uint8_t i = 0; i < 6; ++i) {
-    bool low = digitalRead(HOME_PIN[i]) == LOW;
+    bool low = !((pins >> (HOME_PIN[i] - A0)) & 1);
     if (low && !lowNow[i]) lowSince[i] = now;
     lowNow[i] = low;
   }
@@ -58,6 +68,7 @@ bool pressed(uint8_t i) { return lowNow[i] && micros() - lowSince[i] >= 2000; }
 
 void startHome(uint8_t i) {
   homed &= ~(1 << i);
+  vel[i] = 0;
   if (pressed(i)) {
     m[i].setCurrentPosition(0);
     m[i].moveTo(BACKOFF * 3);
@@ -81,11 +92,10 @@ void command(char* s) {
     state[a] = IDLE;
   } else if (c == 'M' && n == 2 && a >= 0 && a < N && (homed >> a & 1)) {
     m[a].moveTo(constrain(b, 0, MAX_STEPS));
-  } else if (c == 'V' && n == 2) {
-    for (uint8_t i = 0; i < N; ++i) {
-      m[i].setMaxSpeed(a);
-      m[i].setAcceleration(b);
-    }
+  } else if (c == 'V' && n == 2 && a > 0 && b > 0) {
+    maxV = a;
+    accel = b;
+    for (uint8_t i = 0; i < N; ++i) m[i].setMaxSpeed(max((float)a, HOME_SPEED));  // setSpeed() clamps to this
   } else {
     Serial.println("ERR");
     return;
@@ -104,8 +114,36 @@ void setup() {
     dirPort[i] = portOutputRegister(digitalPinToPort(dp));
     stepMask[i] = digitalPinToBitMask(sp);
     dirMask[i] = digitalPinToBitMask(dp);
-    m[i].setMaxSpeed(2000);
-    m[i].setAcceleration(20000);
+    m[i].setMaxSpeed(max(maxV, HOME_SPEED));
+  }
+}
+
+// Update every carriage's speed toward the trapezoid profile for its remaining distance.
+void rampStep(float dt) {
+  float dv = accel * dt;
+  float v0 = sqrt(2.0f * accel);  // speed of the first step from rest, like AccelStepper
+  for (uint8_t i = 0; i < N; ++i) {
+    if (state[i] == SEEK) continue;  // homing sets its own constant speed
+    long d = m[i].distanceToGo();
+    float want = 0;
+    if (d != 0) {
+      // fastest speed that can still stop in time; 0.9 margin so the ramp-down never overshoots the target
+      want = sqrt(1.8f * accel * (float)(d < 0 ? -d : d));
+      if (want > maxV) want = maxV;
+      if (d < 0) want = -want;
+    } else {
+      vel[i] = 0;
+    }
+    if (vel[i] == 0 && want != 0) {  // kick off from rest at the one-step speed
+      vel[i] = want > 0 ? min(want, v0) : max(want, -v0);
+    } else if (vel[i] < want - dv) {
+      vel[i] += dv;
+    } else if (vel[i] > want + dv) {
+      vel[i] -= dv;
+    } else {
+      vel[i] = want;
+    }
+    m[i].setSpeed(vel[i]);
   }
 }
 
@@ -115,10 +153,20 @@ void loop() {
     lastRead = micros();
     readSwitches();
   }
+  static uint32_t lastRamp = 0;
+  uint32_t t = micros();
+  if (t - lastRamp >= 1000) {  // ramp math ~1 kHz, pulses at full loop rate
+    float dt = (t - lastRamp) * 1e-6f;
+    if (dt > 0.005f) dt = 0.005f;  // after a long stall, don't take a giant speed step
+    lastRamp = t;
+    rampStep(dt);
+  }
   for (uint8_t i = 0; i < N; ++i) {
     if (state[i] == SEEK) {
       if (pressed(i)) {
         m[i].setCurrentPosition(0);
+        vel[i] = 0;
+        m[i].setSpeed(0);
         m[i].moveTo(BACKOFF);
         state[i] = IDLE;
         homed |= 1 << i;
@@ -126,8 +174,12 @@ void loop() {
         m[i].runSpeed();
       }
     } else {
-      m[i].run();
-      if (state[i] == CLEAR && m[i].distanceToGo() == 0) startHome(i);
+      m[i].runSpeed();
+      if (m[i].distanceToGo() == 0) {  // arrived: stop pulses now, don't wait for the next ramp update
+        vel[i] = 0;
+        m[i].setSpeed(0);
+        if (state[i] == CLEAR) startHome(i);
+      }
     }
   }
   while (Serial.available()) {
