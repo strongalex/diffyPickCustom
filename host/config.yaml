@@ -57,3 +57,4 @@ frets:
   ring: 0.5          # default seconds a string rings before its carriage moves on. Set on the Frets tab
   ring_strict: false # false cuts the move delay short so the next note is on time. true always waits it out
   settle: 0.05       # default seconds after a carriage arrives before the pluck. Set on the Frets tab
+  max_steps: 3000    # steps/s the Uno really reaches with several carriages moving. Songs plan with this

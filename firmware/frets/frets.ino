@@ -140,8 +140,14 @@ void loop() {
       line[len++] = c;
     }
   }
+  static uint8_t wasRunning = 0;
+  uint8_t running = 0;
+  for (uint8_t i = 0; i < N; ++i)
+    if (m[i].distanceToGo() != 0) running |= 1 << i;
+  bool stopped = wasRunning & ~running;  // report the moment a carriage arrives, not up to 50 ms later
+  wasRunning = running;
   uint32_t now = millis();
-  if (now - lastReport >= 50) {
+  if (now - lastReport >= 50 || stopped) {
     lastReport = now;
     Serial.print('F');
     for (uint8_t i = 0; i < 6; ++i) {

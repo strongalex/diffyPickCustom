@@ -59,6 +59,34 @@ python gui.py
 | Driver A Tx, Rx | 19, 18 |
 | Driver B Tx, Rx | 17, 16 |
 
+## Frets on an ESP32
+
+`firmware/frets_esp32` does the same job as the Uno sketch, with the same commands, so the GUI doesn't change. Its step pulses come from hardware timers, so all six carriages keep full speed together. Power the drivers' VDD rail from the ESP32's 3.3V pin, not 5V.
+
+| Driver | STEP | DIR | Home switch |
+| --- | --- | --- | --- |
+| 0 | 23 | 22 | 32 |
+| 1 | 21 | 19 | 33 |
+| 2 | 18 | 5 | 25 |
+| 3 | 17 | 16 | 26 |
+| 4 | 4 | 2 | 27 |
+| 5 | 15 | 13 | 14 |
+
+STEP and DIR alternate down the right header, skipping TX0 and RX0. The switches are six pins in a row on the left header. Driver 5's DIR is the one exception, on 13 on the left.
+
+Each switch goes from its pin to GND. Driver numbers match the Uno, so the carriage map in `config.yaml` and `FLIP` carry over.
+
+```
+arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+arduino-cli core update-index
+arduino-cli core install esp32:esp32
+arduino-cli lib install FastAccelStepper
+arduino-cli compile --fqbn esp32:esp32:esp32 firmware/frets_esp32
+arduino-cli upload -p COM5 --fqbn esp32:esp32:esp32 firmware/frets_esp32
+```
+
+Then set `max_steps` under `frets` in `host/config.yaml` to 20000, so songs plan with the faster carriages.
+
 ## SERVO42C
 
 Mode CR_vFOC, MStep 8, En L, Protect Disable, UartBaud 19200, UartAddr e0 on A and e1 on B. Power-cycle after changing UART settings.

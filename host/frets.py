@@ -16,6 +16,8 @@ class FretLink:
     def __init__(self, port):
         self.ser = serial.Serial(port, 115200, timeout=0.1, write_timeout=0.5)
         self.pos, self.homed, self.switches = [0] * 6, 0, 0
+        self.moved = [0.0] * 6  # when each carriage's position last changed
+        self.lock = threading.Lock()  # the song and the window both send
         self.last = time.time()
         self.problem = ""
         self.alive = True
@@ -33,7 +35,11 @@ class FretLink:
             s = raw.split()
             if len(s) == 9 and s[0] == "F":
                 try:
-                    self.pos, self.homed, self.switches = [int(v) for v in s[1:7]], int(s[7]), int(s[8])
+                    pos = [int(v) for v in s[1:7]]
+                    self.homed, self.switches = int(s[7]), int(s[8])
+                    now = time.time()
+                    self.moved = [now if a != b else m for a, b, m in zip(pos, self.pos, self.moved)]
+                    self.pos = pos
                 except ValueError:
                     self.problem = f"bad line: {raw[:60]}"
                     continue
@@ -42,7 +48,8 @@ class FretLink:
                 self.problem = f"unexpected line: {raw[:60]}"
 
     def send(self, *parts):
-        self.ser.write((" ".join(str(p) for p in parts) + "\n").encode())
+        with self.lock:
+            self.ser.write((" ".join(str(p) for p in parts) + "\n").encode())
 
     def close(self):
         self.alive = False
@@ -69,6 +76,20 @@ class FretMap:
 
     def teach(self, string, fret, steps):
         self.f["taught"].setdefault(str(string), {})[str(fret)] = int(steps)
+
+    def check(self, string, fret):
+        """A warning if a taught fret sits out of step with its neighbours, as when it went in the wrong gap.
+        Neighbouring fret gaps shrink by about 2^(-1/12) each fret."""
+        t = self.taught(string)
+        lo, hi = t.get(fret - 1), t.get(fret + 1)
+        if lo is None or hi is None or fret not in t:
+            return None
+        a, b = abs(t[fret] - lo), abs(hi - t[fret])
+        want = 2 ** (-1 / 12)
+        if b == 0 or not 0.7 * want < b / a < 1.3 * want:
+            return (f"fret {fret} is {a / STEPS_MM:.1f} mm from fret {fret - 1} but {b / STEPS_MM:.1f} mm from "
+                    f"fret {fret + 1}. Those gaps should be nearly equal, so one of the three may be in the wrong gap")
+        return None
 
     def unteach(self, string, fret):
         t = self.f["taught"].get(str(string), self.f["taught"].get(string, {}))

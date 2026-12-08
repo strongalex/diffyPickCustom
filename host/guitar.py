@@ -107,6 +107,12 @@ class Tops(dict):
     def values(self):
         return [self[n] for n in self]
 
+    def items(self):
+        return [(n, self[n]) for n in self]
+
+    def get(self, n, default=None):
+        return self[n] if n in self else default
+
 
 class Guitar:
     """Tip kinematics and gestures.
@@ -131,7 +137,8 @@ class Guitar:
         self.heights = {n: hs.get(n, h0) for n in range(1, 7)}  # string tops, mm above the lowest tip point
         if drop:
             self.heights = Tops(self.heights, drop)
-        self.lift = min(max(self.heights.values()) + self.clear, hmax)
+        self.open_heights = {n: hs.get(n, h0) for n in range(1, 7)}
+        self.lift = min(max(self.open_heights.values()) + self.clear, hmax)  # open heights, so it stays put
         self.up = self.deg(self.lift)  # lifted tilt
         self.string_h = sorted(self.heights.values())[2]  # a middle string, for the diagram
         self.floor = self.floor_at(self.string_h)
@@ -393,13 +400,15 @@ class Guitar:
     def ready(self, pause=True):
         """Lift, travel to just past the highest string, take the first pluck's lean, and pause."""
         self.lift_here()
-        park = max(self.strings.values()) + self.margin
-        self.link.note(ev="ready", park=park)
-        self._travel(park)
         if self.lean_mode in ("lead", "trail"):
             want = -1 if self.lean_mode == "lead" else 1  # the first pluck heads left
         else:
             want = self.play_side()
+        ends = [max(self.strings.values()) + self.margin, min(self.strings.values()) - self.margin]
+        both = [p for p in ends if self._fits(p, want * self.up) and self._fits(p, self.side * self.up)]
+        park = (both or [p for p in ends if self._fits(p, want * self.up)] or ends)[0]  # past the strings, in reach
+        self.link.note(ev="ready", park=park)
+        self._travel(park)
         self.flip(park, want)
         if pause:
             time.sleep(self.ready_wait)
@@ -916,6 +925,8 @@ def play_song(g, events, log=print, frets=None):
         for s, (_, f) in nxt.items():
             frets.move(s, f)
     fret_late = 0
+    fret_waited = 0.0
+    busy = []  # seconds the pick spent on each gesture
     queued = []  # (wall time, string, fret) moves held back while a string rings
 
     def service():
@@ -929,8 +940,8 @@ def play_song(g, events, log=print, frets=None):
     late = []
     for i, (t, kind, a, b, speed, *rest) in enumerate(events):
         need = rest[0] if rest else {}
-        if kind == "chord" and g.tip is not None and abs(g.tip - g.strings[a]) > abs(g.tip - g.strings[b]):
-            a, b = b, a  # a chord from a MIDI file strums from whichever end is nearer
+        if kind == "chord" and (g.strings[b] - g.strings[a]) * g.side > 0:
+            a, b = b, a  # strum the way the pick already trails, so it never has to flip its lean
         start = t0 + t - lead(kind, a, b)
         while time.time() < start:
             g._check()
@@ -951,13 +962,17 @@ def play_song(g, events, log=print, frets=None):
                 time.sleep(0.005)
             if time.time() >= end:
                 fret_late += 1
-            elif waited:
-                time.sleep(frets.settle)  # only a carriage that just arrived needs to settle
+            else:  # settle only what's left since the carriage stopped
+                rest = frets.settle - min((frets.since(s) for s in need), default=frets.settle)
+                if rest > 0:
+                    time.sleep(rest)
             if waited:
+                fret_waited += time.time() - w0
                 g.link.note(ev="fret_wait", strings=sorted(need), s=round(time.time() - w0, 3))
         lag = time.time() - start
         if lag > 0.03:
             late.append(lag)
+        g0 = time.time()
         if kind == "pluck":
             g.pluck(a, speed)
         elif kind == "roll":
@@ -965,6 +980,7 @@ def play_song(g, events, log=print, frets=None):
                 g.pluck(n, speed)
         else:
             g.strum(first=a, last=b, speed=speed)
+        busy.append(time.time() - g0)
         if frets:
             now = time.time()
             for s in need:
@@ -979,6 +995,19 @@ def play_song(g, events, log=print, frets=None):
         msg += f". {len(late)} of {len(events)} sounded late, worst {max(late) * 1000:.0f} ms"
     if fret_late:
         msg += f". {fret_late} waited over 1 s for a carriage"
+    if fret_waited > 0.5:
+        msg += f". Waiting for carriages cost {fret_waited:.1f} s"
+    if len(events) > 1 and busy:
+        need_s = (events[-1][0] - events[0][0]) / (len(events) - 1)
+        took = sum(busy) / len(busy)
+        if took > need_s:
+            msg += (f". The pick takes {took:.2f} s a note but the song gives {need_s:.2f} s, "
+                    f"so it keeps up at about {100 * need_s / took:.0f}% of this tempo")
+    lows = [n for n, h in g.open_heights.items() if h - g.dig < 0]
+    if lows:
+        many = len(lows) > 1
+        msg += (f". String{'s' if many else ''} {', '.join(map(str, sorted(lows)))} sit{'' if many else 's'} "
+                f"less than the dig above the lowest tip point, so the pick can't dig in fully. Raise the guitar")
     log(msg)
 
 

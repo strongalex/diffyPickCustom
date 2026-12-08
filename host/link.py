@@ -79,7 +79,10 @@ class Link:
                 raw, buf = buf.split(b"\n", 1)
                 line = raw.decode(errors="replace").strip()
                 if line:
-                    self._handle(line)
+                    try:
+                        self._handle(line)
+                    except Exception as e:  # noqa: BLE001  a garbled line must not stop the reader
+                        self.note(ev="bad_line", m=line[:80], error=repr(e))
 
     def note(self, **kv):
         if self.recorder:

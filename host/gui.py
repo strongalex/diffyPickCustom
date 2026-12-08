@@ -361,6 +361,11 @@ class App:
                 self.cal["fret_port"] = port
                 self.mark_dirty()
                 self.log_line(f"frets connected on {port}")
+                for n in range(1, 7):
+                    for k in sorted(self.fmap.taught(n)):
+                        w = self.fmap.check(n, k)
+                        if w:
+                            self.log_line(f"string {n}: {w}")
                 self.fret_speed(quiet=True)
             self.root.after(0, done)
         threading.Thread(target=work, daemon=True).start()
@@ -377,6 +382,50 @@ class App:
         except ValueError:
             pass
 
+    def fret_move_model(self):
+        """(overhead s, steps/s) that fit how long carriage moves have really taken, from the calibration.
+        Before any are measured, the speed setting capped at max_steps, plus 0.1 s to start and report."""
+        m = self.cal.get("fret_model") or {}
+        if m.get("rate"):
+            return float(m["overhead"]), float(m["rate"])
+        return 0.1, self.fret_plan_speed()[0]
+
+    def fret_move_time(self, d):
+        if d <= 0:
+            return 0.0
+        c0, v = self.fret_move_model()
+        return c0 + d / v
+
+    def fret_learn(self, d, dt):
+        """Fits move time = overhead + length / rate to the last 60 real moves, so planning matches the board."""
+        if d < 100 or not 0.02 < dt < 3.0:
+            return
+        s = self.__dict__.setdefault("fret_samples", [])
+        s.append((d, dt))
+        del s[:-60]
+        if len(s) < 12 or len(s) % 6:
+            return
+        n = len(s)
+        mx, my = sum(a for a, _ in s) / n, sum(b for _, b in s) / n
+        sxx = sum((a - mx) ** 2 for a, _ in s)
+        if sxx <= 0:
+            return
+        k = sum((a - mx) * (b - my) for a, b in s) / sxx  # seconds per step
+        if k <= 0:
+            return
+        rate = min(max(1 / k, 500.0), 60000.0)
+        c0 = min(max(my - mx / rate, 0.0), 0.5)
+        self.cal["fret_model"] = {"overhead": round(c0, 3), "rate": round(rate)}
+        self.root.after(0, self.mark_dirty)
+
+    def fret_plan_speed(self):
+        """Speed (steps/s) and acceleration (steps/s^2) to plan carriage moves with. The Uno can't step
+        faster than frets.max_steps with several carriages moving, whatever the setting says."""
+        fs = self.cal.get("fret_speed", {})
+        cap = float(self.cfg.get("frets", {}).get("max_steps", 3000))
+        return (min(float(fs.get("speed", 90)) * frets.STEPS_MM, cap),
+                float(fs.get("accel", 900)) * frets.STEPS_MM)
+
     def fret_speed(self, quiet=False):
         try:
             v, a = float(self.fspeed_var.get()), float(self.faccel_var.get())
@@ -387,7 +436,10 @@ class App:
         if self.fl:
             self.fret_send("V", round(v * frets.STEPS_MM), round(a * frets.STEPS_MM))
             if not quiet:
-                self.log_line(f"frets at {v:g} mm/s, {a:g} mm/s²")
+                cap = float(self.cfg.get("frets", {}).get("max_steps", 3000)) / frets.STEPS_MM
+                self.log_line(f"frets at {v:g} mm/s, {a:g} mm/s²" + (
+                    f". Songs plan for {cap:.0f} mm/s, about what the Uno manages with several carriages moving"
+                    if v > cap else ""))
 
     def fret_send(self, *parts):
         if not self.fl:
@@ -438,6 +490,10 @@ class App:
         self.fmap.teach(n, fr, self.fl.pos[c])
         self.mark_dirty()
         self.log_line(f"string {n} fret {fr} at {self.fl.pos[c] / frets.STEPS_MM:.1f} mm")
+        for k in (fr - 1, fr, fr + 1):
+            w = self.fmap.check(n, k)
+            if w:
+                self.log_line(f"string {n}: {w}")
 
     def fret_now(self, n):
         """Fret the carriage on string n is pressing, 0 when open or unknown."""
@@ -478,8 +534,8 @@ class App:
 
     def fret_scale(self):
         """Up the taught frets on one string and back down, plucking each note."""
-        if not self.need_hold() or not self.fl:
-            return self.error("Connect and Hold the pick, and connect the fret Uno.") if self.link else None
+        if not self.need_homed() or not self.fl:
+            return self.error("Connect the fret board.") if self.link and self.link.homed else None
         n, car = self.fret_pick()
         if car is None:
             return
@@ -519,7 +575,7 @@ class App:
     def fret_riff(self):
         """Eighth notes bouncing between the selected string and the next one, each hopping between two frets.
         A carriage moves while the other string plays."""
-        if not self.need_hold() or not self.fl:
+        if not self.need_homed() or not self.fl:
             return
         a = int(self.fstr_var.get())
         have = [n for n in range(1, 7) if self.fmap.carriage(n) is not None and len(self.fmap.taught(n)) >= 2
@@ -564,30 +620,40 @@ class App:
             self.log_line(f"string {n} fret {fr} wasn't set")
 
     def draw_frets(self):
+        try:
+            self._draw_frets()
+        finally:
+            self.root.after(100, self.draw_frets)
+
+    def _draw_frets(self):
         c = self.fcanvas
         H = max(c.winfo_height(), 120)
         c.delete("all")
         X = getattr(self, "main_X", None)
         if X is None:
-            self.root.after(200, self.draw_frets)
             return
         span = max([v for n in range(1, 7) for v in self.fmap.taught(n).values()] + [2000]) * 1.1
-        Y = lambda st: 22 + st / span * (H - 32)  # noqa: E731
+        Y = lambda st: H - 14 - st / span * (H - 36)  # noqa: E731  nut at the top, home switch at the bottom
         xs = {int(k): v for k, v in (self.cal.get("strings") or {}).items()}
         sw = getattr(self.fl, "switches", 0) if self.fl else 0
         try:
             tun = guitar.parse_tuning(self.tuning_var.get())
         except Exception:  # noqa: BLE001
             tun = None
+        if self.fl:  # switch presses and dropouts go in the log, so a session can be checked later
+            state = (sw, time.time() - self.fl.last > 0.5, self.fl.problem)
+            if state != getattr(self, "_fret_state", None):
+                self._fret_state = state
+                self.note("fret_board", switches=sw, quiet=state[1], problem=self.fl.problem)
         if self.fl and time.time() - self.fl.last > 0.5:
-            c.create_text(8, H - 8, anchor="w", fill=RED, font=("TkDefaultFont", 9),
-                          text="Fret Uno not reporting. " + (self.fl.problem or "No lines at all"))
+            c.create_text(8, 22, anchor="w", fill=RED, font=("TkDefaultFont", 9),
+                          text="Fret board not reporting. " + (self.fl.problem or "No lines at all"))
         for n in range(1, 7):
             if n not in xs:
                 continue
             x = X(xs[n])
             car = self.fmap.carriage(n)
-            c.create_line(x, Y(0), x, H - 6, fill=STRING if car is not None else GRAY, width=1 + (n > 3))
+            c.create_line(x, 16, x, Y(0), fill=STRING if car is not None else GRAY, width=1 + (n > 3))
             c.create_text(x, 8, text=str(n), fill=MUTED, font=("TkDefaultFont", 8))
             for fr in range(25):
                 st = self.fmap.steps(n, fr)
@@ -597,7 +663,7 @@ class App:
             if car is None or not self.fl:
                 continue
             on = sw >> car & 1
-            c.create_oval(x - 4, Y(0) - 8, x + 4, Y(0), fill=RED if on else BG, outline=RED if on else GRAY)
+            c.create_oval(x - 4, Y(0) + 1, x + 4, Y(0) + 9, fill=RED if on else BG, outline=RED if on else GRAY)
             p = self.fl.pos[car]
             homed = self.fl.homed >> car & 1
             col = PURPLE_HI if homed else ORANGE
@@ -609,7 +675,6 @@ class App:
             if homed and fr is not None and fr == int(fr) and tun:
                 txt = f"{int(fr)} {guitar.note_name(tun[n - 1] + int(fr))}" + (f" -{d:.2f}" if d >= 0.01 else "")
             c.create_text(x + 9, Y(p), anchor="w", font=("TkDefaultFont", 8), fill=col, text=txt)
-        self.root.after(100, self.draw_frets)
 
     def _build_setup(self, nb):
         f = self._scroll_tab(nb, "Setup")
@@ -863,6 +928,15 @@ class App:
             return False
         if not self.link.enabled:
             messagebox.showinfo("Diffy pick", "Press Hold first.")
+            return False
+        return True
+
+    def need_homed(self):
+        """Gestures plan from the carriage's homed position. Unhomed, a move can run the carriage into its end."""
+        if not self.need_hold():
+            return False
+        if not (self.link.homed and self.link.zeroed):
+            messagebox.showinfo("Diffy pick", "Home the carriage and zero the pick first.")
             return False
         return True
 
@@ -1267,8 +1341,8 @@ class App:
         if isinstance(event.widget, (tk.Entry, ttk.Entry, ttk.Spinbox, ttk.Combobox)):
             return
         if self.nb.tab(self.nb.select(), "text") == "Frets":
-            if dy:  # down the neck is down the screen
-                self.fret_jog(-dy * 2)
+            if dy:  # up the screen is toward the nut, as the neck view draws it
+                self.fret_jog(dy * 2)
             else:
                 self.fret_next(1 if dx > 0 else -1)
             return
@@ -1299,7 +1373,7 @@ class App:
         self.strings_var.set("   ".join(rows[:3]) + "\n" + "   ".join(rows[3:]))
 
     def go_string(self):
-        if self.need_hold():
+        if self.need_homed():
             n = int(self.string_var.get())
             self.run_bg(f"go to {n}", lambda: self.guitar(drop=False).hover(n))  # open heights, as Set height records
 
@@ -1349,7 +1423,7 @@ class App:
         self.shift_strings(self.guitar().tip_x(*self.link.pose) - float(s[n]))
 
     def pluck_string(self):
-        if self.need_hold():
+        if self.need_homed():
             n = int(self.string_var.get())
             self.run_bg(f"pluck {n}", lambda: self.guitar().pluck(n))
 
@@ -1459,7 +1533,7 @@ class App:
                            f"lean flip {flip * 1000:.0f} ms. At speed {speed:.2f}")
 
     def run_demo(self, name):
-        if not self.need_hold():
+        if not self.need_homed():
             return
         self.angles_changed()
         demos = Demos(self.link, self.cfg, self.cal, self.cancel, scale=self.speed_var.get(), log=self.log_line,
@@ -1503,9 +1577,9 @@ class App:
         self.tuning_changed()
         try:
             fm = self.fret_song_map()
-            fs = float(self.cal.get("fret_speed", {}).get("speed", 90)) * frets.STEPS_MM
+            c0, fs = self.fret_move_model()
             events, fit = guitar.load_song(p, max(bpm, 1.0), self.tuning_var.get(), self.chords_var.get(),
-                                           frets=fm, fret_speed=fs, fret_ring=self.fret_timing("ring"))
+                                           frets=fm, fret_speed=fs, fret_ring=self.fret_timing("ring") + c0)
         except Exception as e:  # a broken file or no mido
             return messagebox.showinfo("Diffy pick", f"Cannot read {p.name}. {e}")
         if not events:
@@ -1538,21 +1612,31 @@ class App:
         app = self
 
         class Player:
+            started = {}  # string -> (when the move was sent, its length in steps)
+
             def move(self, n, fr):
                 car = app.fmap.carriage(n)
+                if app.fl.pos[car] == app.fmap.steps(n, fr):
+                    return  # already there
                 app.link.note(ev="fret_move", string=n, fret=fr, at=app.fl.pos[car], to=app.fmap.steps(n, fr))
+                self.started[n] = (time.time(), abs(app.fmap.steps(n, fr) - app.fl.pos[car]))
                 app.fl.send("M", car, app.fmap.steps(n, fr))
 
+            def since(self, n):
+                """Seconds since this carriage last moved."""
+                return time.time() - app.fl.moved[app.fmap.carriage(n)]
+
             def there(self, n, fr):
-                return app.fl.pos[app.fmap.carriage(n)] == app.fmap.steps(n, fr)
+                ok = app.fl.pos[app.fmap.carriage(n)] == app.fmap.steps(n, fr)
+                if ok and n in self.started:
+                    t0, d = self.started.pop(n)
+                    app.fret_learn(d, time.time() - t0)
+                return ok
 
             def eta(self, n, fr):
-                """Seconds to get there from where the carriage is, for a trapezoid move."""
-                fs = app.cal.get("fret_speed", {})
-                v = float(fs.get("speed", 90)) * frets.STEPS_MM
-                a = float(fs.get("accel", 900)) * frets.STEPS_MM
+                """Seconds to get there from where the carriage is, from how long moves have really taken."""
                 d = abs(app.fmap.steps(n, fr) - app.fl.pos[app.fmap.carriage(n)])
-                return 2 * (d / a) ** 0.5 if d < v * v / a else d / v + v / a
+                return app.fret_move_time(d)
 
             ring = app.fret_timing("ring")
             strict = bool(app.cfg.get("frets", {}).get("ring_strict", False))
@@ -1614,6 +1698,9 @@ class App:
         if lines:
             self.log.config(state="normal")
             self.log.insert("end", "\n".join(lines) + "\n")
+            extra = int(self.log.index("end-1c").split(".")[0]) - 2000
+            if extra > 0:  # a long session's log slows the window down
+                self.log.delete("1.0", f"{extra + 1}.0")
             self.log.see("end")
             self.log.config(state="disabled")
         base = self.conn_var.get().split("  |")[0]
